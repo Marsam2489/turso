@@ -1075,7 +1075,9 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateSchema(_)
-            | CatalogCmd::DropSchema(_) => {}
+            | CatalogCmd::DropSchema(_)
+            | CatalogCmd::CreateFunction(_)
+            | CatalogCmd::DropFunction(_) => {}
         }
         Ok(())
     }
