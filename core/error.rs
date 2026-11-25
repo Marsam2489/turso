@@ -123,6 +123,14 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A statement uses something the engine does not support, such as a
+    /// feature in a place where the engine cannot run it.
+    #[error("{0}")]
+    NotSupported(String),
+    /// A statement uses a function as a function of another kind, such as
+    /// ORDER BY on a function that is not an aggregate.
+    #[error("{0}")]
+    WrongFunctionKind(String),
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
