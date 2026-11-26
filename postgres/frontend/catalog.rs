@@ -331,7 +331,16 @@ impl Dialect for PostgresDialect {
     }
 
     fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        let names: Vec<&str> = operand_types.iter().map(String::as_str).collect();
+        let names: Vec<String> = operand_types
+            .iter()
+            .map(|name| match name.as_str() {
+                "float4" | "float8" => pg_type_oid(name)
+                    .map(|oid| crate::functions::format_type(oid, -1))
+                    .unwrap_or_else(|| name.clone()),
+                _ => name.clone(),
+            })
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         crate::functions::undefined_operator_of(op, &names)
     }
 
