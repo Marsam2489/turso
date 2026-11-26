@@ -1,0 +1,111 @@
+# Arithmetic on float4 and float8. An operator on two values of float types
+# runs the function of its pg_operator row, so the result has the type of the
+# row, and a NaN, an infinity and a zero with a sign are kept.
+# gaps/float-functions.sqltest has what still differs.
+
+@database :memory:
+
+test float8-nan-plus-number-is-nan {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('NaN');
+    SELECT x + 1 FROM t;
+}
+expect {
+    NaN
+}
+
+test float8-infinity-times-zero-is-nan {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('Infinity');
+    SELECT x * 0 FROM t;
+}
+expect {
+    NaN
+}
+
+test float8-division-by-nan-is-nan {
+    CREATE TABLE t (x float8, y float8);
+    INSERT INTO t VALUES (0, 'NaN');
+    SELECT x / y FROM t;
+}
+expect {
+    NaN
+}
+
+# 0.1 times 9007199254740992 is halfway between 900719925474099.2 and
+# 900719925474099.3, and PostgreSQL writes the first.
+test float8-product-writes-the-digits-that-postgresql-writes {
+    CREATE TABLE t (x float8, y float8);
+    INSERT INTO t VALUES (0.1, 9007199254740993);
+    SELECT x * y FROM t;
+}
+expect {
+    900719925474099.2
+}
+
+test float-division-by-zero-fails {
+    SELECT 1::float8 / 0::float8;
+}
+@sqlstate 22012
+expect error {}
+
+test float4-addition-gives-float4-digits {
+    CREATE TABLE t (a float4, b float4);
+    INSERT INTO t VALUES (0.1, 0);
+    SELECT a + b FROM t;
+}
+expect {
+    0.1
+}
+
+test float8-arithmetic-is-written-as-a-float8 {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES (1.5);
+    SELECT x + x FROM t;
+}
+expect {
+    3
+}
+
+test float8-product-keeps-negative-zero {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('-0');
+    SELECT x * 1::float8 FROM t;
+}
+expect {
+    -0
+}
+
+test float8-times-an-infinity-literal {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES (2);
+    SELECT x * 'Infinity' FROM t;
+}
+expect {
+    Infinity
+}
+
+test float8-overflow-is-an-error {
+    CREATE TABLE t (x float8, y float8);
+    INSERT INTO t VALUES ('1e308', 10);
+    SELECT x * y FROM t;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test float4-and-float8-give-a-float8 {
+    SELECT 0.1::float4 + 0::float8, 0.1::float8 + 0::float4, -(0.1::float4), -(1.5::float8);
+}
+expect {
+    0.10000000149011612|0.1|-0.1|-1.5
+}
+
+test float4-overflow-is-an-error {
+    SELECT 3e38::float4 + 3e38::float4;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
