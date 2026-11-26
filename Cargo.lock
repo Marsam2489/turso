@@ -7423,6 +7423,7 @@ dependencies = [
 name = "turso_pg_catalog"
 version = "0.9.0-pre.7"
 dependencies = [
+ "ryu",
  "turso_core",
  "turso_pg_catalog_gen",
 ]
@@ -7435,6 +7436,7 @@ dependencies = [
  "prettyplease",
  "proc-macro2",
  "quote",
+ "ryu",
  "syn 2.0.100",
 ]
 
