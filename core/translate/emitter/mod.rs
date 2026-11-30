@@ -25,11 +25,14 @@ use super::{
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{
-    self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
-};
+use crate::ast::{self, Expr, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::{
+    row_write::Target,
+    slot::{Counter, Counts, JumpIfZero, SetCounter, SetLimitPlusOffset},
+    Scope,
+};
 use crate::schema::{
     BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
     Table,
@@ -51,9 +54,7 @@ use crate::{
     error::SQLITE_CONSTRAINT_CHECK,
     function::Func,
     sync::Arc,
-    util::{
-        check_expr_references_column, exprs_are_equivalent, normalize_ident, parse_numeric_literal,
-    },
+    util::{check_expr_references_column, exprs_are_equivalent, normalize_ident},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -1039,6 +1040,11 @@ impl LimitCtx {
             reg_limit,
             initialize_counter: false,
         }
+    }
+
+    /// The LIMIT counter, for the operations of `core/ops/slot.rs`.
+    pub fn counter(&self) -> Counter {
+        Counter::seam_from_register(self.reg_limit)
     }
 }
 
@@ -2033,107 +2039,47 @@ pub(crate) fn init_limit(
         return Ok(());
     };
 
+    let limit_counter = limit_ctx.counter();
+
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: limit_ctx.reg_limit,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: limit_ctx.reg_limit,
-                        });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: limit_ctx.reg_limit,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    let r = limit_ctx.reg_limit;
-
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        r,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: r,
-                        target_pc: None,
-                    });
-                }
-            }
+            Scope::new(program).run(SetCounter {
+                counter: limit_counter,
+                to: expr,
+                counts: Counts::RowsToGive,
+                resolver: &t_ctx.resolver,
+            })?;
         }
     }
 
     if t_ctx.reg_offset.is_none() {
         if let Some(expr) = offset {
+            // Other files read these two registers as numbers, so they are
+            // allocated here and not by an operation.
             let offset_reg = program.alloc_register();
-            t_ctx.reg_offset = Some(offset_reg);
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: offset_reg,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: offset_reg,
-                        });
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: offset_reg,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        offset_reg,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg: offset_reg,
-                target_pc: None,
-            });
-
             let combined_reg = program.alloc_register();
+            t_ctx.reg_offset = Some(offset_reg);
             t_ctx.reg_limit_offset_sum = Some(combined_reg);
-            program.add_comment(program.offset(), "OFFSET + LIMIT");
-            program.emit_insn(Insn::OffsetLimit {
-                limit_reg: limit_ctx.reg_limit,
-                offset_reg,
-                combined_reg,
+            let offset_counter = Counter::seam_from_register(offset_reg);
+            let mut cx = Scope::new(program);
+            cx.run(SetCounter {
+                counter: offset_counter,
+                to: expr,
+                counts: Counts::RowsToSkip,
+                resolver: &t_ctx.resolver,
+            })?;
+            cx.run(SetLimitPlusOffset {
+                limit: limit_counter,
+                offset: offset_counter,
+                into: Counter::seam_from_register(combined_reg),
             });
         }
     }
 
-    // exit early if LIMIT 0
-    program.emit_insn(Insn::IfNot {
-        reg: limit_ctx.reg_limit,
-        target_pc: end_label,
-        jump_if_null: false,
+    // A LIMIT of 0 gives no row.
+    Scope::new(program).run(JumpIfZero {
+        counter: limit_counter,
+        to: Target::seam_from_label(end_label),
     });
 
     Ok(())

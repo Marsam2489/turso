@@ -13,11 +13,14 @@
 pub mod eval;
 pub mod index_build;
 pub mod plain_rows;
+pub mod query_source;
 mod row;
 pub mod row_write;
 pub mod rowid_watermark;
 pub mod schema_change;
 pub mod schema_memory;
+pub mod sink;
+pub mod slot;
 pub mod statement;
 pub mod table_rows;
 pub mod table_storage;

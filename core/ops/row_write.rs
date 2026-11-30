@@ -712,7 +712,7 @@ impl Operation for DeleteIndexEntry {
 /// A place of the statement that an operation can jump to.
 #[derive(Debug, Clone, Copy)]
 pub struct Target {
-    label: BranchOffset,
+    pub(super) label: BranchOffset,
 }
 
 impl Target {
