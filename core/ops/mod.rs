@@ -12,13 +12,14 @@
 
 pub mod plain_rows;
 mod row;
+pub mod row_write;
 pub mod rowid_watermark;
 pub mod schema_change;
 pub mod table_rows;
 mod val;
 
 pub use row::{EmitRow, RowBuffer, Value};
-pub use val::{NewConstant, NewVal, OpenCursor, Store, Val};
+pub use val::{NewConstant, NewVal, OpenCursor, Store, Val, Vals};
 
 use crate::vdbe::builder::ProgramBuilder;
 

@@ -2349,61 +2349,6 @@ fn generated_column(
         .next()
 }
 
-/// Emit code to load the value of an IndexColumn from the NEW image of the row being updated.
-/// Handling expression indexes and regular columns. A virtual column is copied from its
-/// register, because UPDATE computes the virtual columns of the NEW image before the index keys.
-#[allow(clippy::too_many_arguments)]
-fn emit_index_column_value_new_image(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    columns: &[Column],
-    columns_start_reg: usize,
-    rowid_reg: usize,
-    idx_col: &IndexColumn,
-    dest_reg: usize,
-    layout: &ColumnLayout,
-    table: &Arc<BTreeTable>,
-) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
-        let column_regs: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if col.is_rowid_alias() {
-                    rowid_reg
-                } else {
-                    layout.to_register(columns_start_reg, i)
-                }
-            })
-            .collect();
-        crate::translate::expr::emit_dml_expr_index_value(
-            program,
-            resolver,
-            expr,
-            columns,
-            &column_regs,
-            table,
-            dest_reg,
-        )?;
-    } else {
-        let col_in_table = columns
-            .get(idx_col.pos_in_table)
-            .expect("column index out of bounds");
-        let src_reg = if col_in_table.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(columns_start_reg, idx_col.pos_in_table)
-        };
-        program.emit_insn(Insn::Copy {
-            src_reg,
-            dst_reg: dest_reg,
-            extra_amount: 0,
-        });
-    }
-    Ok(())
-}
-
 /// Emit bytecode for evaluating CHECK constraints.
 /// Assumes the resolver cache is already populated with column-to-register mappings.
 #[allow(clippy::too_many_arguments)]

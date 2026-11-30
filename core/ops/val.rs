@@ -105,3 +105,23 @@ impl OpenCursor {
         Self { cursor }
     }
 }
+
+/// Values in registers that follow each other, for example the key of an
+/// index or the columns of a row image.
+#[derive(Debug, Clone, Copy)]
+pub struct Vals {
+    pub(super) start: usize,
+    pub(super) count: usize,
+}
+
+impl Vals {
+    /// A seam of the migration: the handle of `count` registers from `start`
+    /// that hand-written code allocated. The statements that write rows keep
+    /// the row image and the index keys in such registers.
+    ///
+    /// Count the uses with `rg 'seam_from_registers'`. The count can only go
+    /// down.
+    pub fn seam_from_registers(start: usize, count: usize) -> Self {
+        Self { start, count }
+    }
+}

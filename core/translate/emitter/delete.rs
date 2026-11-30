@@ -1,6 +1,11 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::TriggerEvent;
 use crate::namespace::NamespaceRef;
+use crate::ops::row_write::{
+    CursorRow, DeleteIndexEntry, EndGuard, FkStep, InIndex, IndexKey, IndexLookupForm, KeyOf,
+    NullKey, ParentLookup, RowSource, RowidOf, SeekForm, SeekRow, SkipUnlessMember, Target, Via,
+};
+use crate::ops::{OpenCursor, Scope, Val};
 use crate::{
     emit_explain,
     schema::{BTreeTable, ColumnLayout, ForeignKey, ResolvedFkRef},
@@ -8,7 +13,6 @@ use crate::{
     translate::{
         emitter::{
             emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
-            emit_index_column_value_old_image, emit_partial_index_where_old_image,
             emit_program_for_select, gencol::emit_row_from_cursor, get_triggers_including_temp,
             has_triggers_including_temp, OperationMode, TriggerTime,
         },
@@ -18,10 +22,7 @@ use crate::{
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
             ReturningBufferCtx,
         },
-        fkeys::{
-            build_index_affinity_string, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
-        },
+        fkeys::ForeignKeyActions,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
             DeletePlan, EvalAt, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Operation,
@@ -414,99 +415,36 @@ pub fn emit_fk_child_decrement_for_key(
         resolver,
     )?;
 
-    // Fast path: if any FK column is NULL can't be a violation
-    let null_skip = program.allocate_label();
-    for &pos in &child_positions {
-        program.emit_insn(Insn::IsNull {
-            reg: child_key.to_column_reg(pos),
-            target_pc: null_skip,
-        });
-    }
-
-    let Some(fk_ref) = fk_ref else {
-        emit_guarded_fk_decrement(program, null_skip, true);
-        program.preassign_label_to_next_insn(null_skip);
-        return Ok(());
+    let parent_tbl = fk_ref.map(|fk_ref| {
+        resolver
+            .with_schema(database_id, |s| {
+                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+            })
+            .expect("parent btree")
+    });
+    let via = match fk_ref {
+        None => Via::NoParentTable,
+        Some(fk_ref) if fk_ref.parent_uses_rowid => Via::Rowid,
+        Some(fk_ref) => Via::Index {
+            index: fk_ref.parent_unique_index.as_ref().expect("unique index"),
+            form: IndexLookupForm::CloseTwice,
+        },
     };
-    if fk_ref.parent_uses_rowid {
-        // Probe parent table by rowid
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
-            })
-            .expect("parent btree");
-        let pcur = open_read_table(program, &parent_tbl, database_id);
-
-        let tmpi = program.alloc_register();
-        program.emit_insn(Insn::Copy {
-            src_reg: child_key.to_column_reg(child_positions[0]),
-            dst_reg: tmpi,
-            extra_amount: 0,
-        });
-        // A key that is not an integer cannot match a parent rowid, so the
-        // parent is missing, and NotExists jumps there too
-        let missing = program.allocate_label();
-        let done = program.allocate_label();
-        program.emit_insn(Insn::MustBeInt {
-            reg: tmpi,
-            target_pc: Some(missing),
-        });
-
-        program.emit_insn(Insn::NotExists {
-            cursor: pcur,
-            rowid_reg: tmpi,
-            target_pc: missing,
-        });
-
-        // Parent FOUND, no decrement
-        program.emit_insn(Insn::Close { cursor_id: pcur });
-        program.emit_insn(Insn::Goto { target_pc: done });
-
-        // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
-        program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
-        emit_guarded_fk_decrement(program, done, true);
-        program.preassign_label_to_next_insn(done);
-    } else {
-        // Probe parent unique index
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
-            })
-            .expect("parent btree");
-        let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
-        let icur = open_read_index(program, idx, database_id);
-
-        // Build probe from current child row
-        let n = fk_ref.fk.child_columns.len();
-        let probe = program.alloc_registers(n);
-        for (i, &pos) in child_positions.iter().enumerate() {
-            program.emit_insn(Insn::Copy {
-                src_reg: child_key.to_column_reg(pos),
-                dst_reg: probe + i,
-                extra_amount: 0,
-            });
-        }
-        program.emit_insn(Insn::Affinity {
-            start_reg: probe,
-            count: std::num::NonZeroUsize::new(n).unwrap(),
-            affinities: build_index_affinity_string(idx, &parent_tbl),
-        });
-
-        let ok = program.allocate_label();
-        program.emit_insn(Insn::Found {
-            cursor_id: icur,
-            target_pc: ok,
-            record_reg: probe,
-            num_regs: n,
-        });
-        program.emit_insn(Insn::Close { cursor_id: icur });
-        emit_guarded_fk_decrement(program, ok, true);
-        program.preassign_label_to_next_insn(ok);
-        program.emit_insn(Insn::Close { cursor_id: icur });
-    }
-    program.preassign_label_to_next_insn(null_skip);
-    Ok(())
+    // If any FK column is NULL, the row can't be a violation, and the lookup
+    // is skipped. A key that is not an integer cannot match a parent rowid,
+    // so the parent is missing. The decrement is guarded to avoid underflow.
+    Scope::new(program).run(ParentLookup {
+        parent: parent_tbl.as_ref(),
+        db: database_id,
+        key: child_positions
+            .iter()
+            .map(|&pos| Val::seam_from_register(child_key.to_column_reg(pos)))
+            .collect(),
+        null_key: NullKey::SkipLookup,
+        via,
+        same_row: None,
+        on_missing: FkStep::Repair { deferred: true },
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,24 +560,19 @@ fn emit_delete_insns<'a>(
     let iteration_idx_delete_ctx = if let Some(index) = iteration_index {
         let iteration_index_cursor =
             program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                column_index,
-                start_reg + reg_offset,
-            )?;
-        }
-        program.emit_insn(Insn::RowId {
-            cursor_id: main_table_cursor_id,
-            dest: start_reg + num_regs - 1,
-        });
-        Some((iteration_index_cursor, start_reg, num_regs))
+        let key = Scope::new(program).run(IndexKey {
+            index,
+            of: KeyOf::Cursor {
+                row: CursorRow {
+                    cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+                    table_id: internal_id,
+                    tables: table_references,
+                },
+                rowid: RowidOf::Cursor,
+            },
+            resolver: &t_ctx.resolver,
+        })?;
+        Some((iteration_index_cursor, key))
     } else {
         None
     };
@@ -662,12 +595,10 @@ fn emit_delete_insns<'a>(
 
     // Delete from the iteration index after deleting from the main table,
     // using the key values captured above.
-    if let Some((iteration_index_cursor, start_reg, num_regs)) = iteration_idx_delete_ctx {
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: iteration_index_cursor,
-            raise_error_if_no_matching_entry: true,
+    if let Some((iteration_index_cursor, key)) = iteration_idx_delete_ctx {
+        Scope::new(program).run(DeleteIndexEntry {
+            cursor: OpenCursor::seam_from_cursor_id(iteration_index_cursor),
+            key,
         });
     }
     Ok(())
@@ -783,49 +714,34 @@ fn emit_delete_row_common(
             .collect::<Vec<_>>();
 
         for (index, index_cursor_id) in indexes_to_delete {
-            let skip_delete_label = emit_partial_index_where_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                &index,
-            )?
-            .map(|where_reg| {
-                let skip_label = program.allocate_label();
-                program.emit_insn(Insn::IfNot {
-                    reg: where_reg,
-                    jump_if_null: true,
-                    target_pc: skip_label,
-                });
-                skip_label
+            let mut cx = Scope::new(program);
+            let member = cx.run(InIndex {
+                index: &index,
+                row: RowSource::Cursor(CursorRow {
+                    cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+                    table_id: internal_id,
+                    tables: table_references,
+                }),
+                resolver: &t_ctx.resolver,
+            })?;
+            let guard = cx.run(SkipUnlessMember(member));
+            let key = cx.run(IndexKey {
+                index: &index,
+                of: KeyOf::Cursor {
+                    row: CursorRow {
+                        cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+                        table_id: internal_id,
+                        tables: table_references,
+                    },
+                    rowid: RowidOf::Cursor,
+                },
+                resolver: &t_ctx.resolver,
+            })?;
+            cx.run(DeleteIndexEntry {
+                cursor: OpenCursor::seam_from_cursor_id(index_cursor_id),
+                key,
             });
-            let num_regs = index.columns.len() + 1;
-            let start_reg = program.alloc_registers(num_regs);
-            for (reg_offset, column_index) in index.columns.iter().enumerate() {
-                emit_index_column_value_old_image(
-                    program,
-                    &t_ctx.resolver,
-                    table_references,
-                    main_table_cursor_id,
-                    internal_id,
-                    column_index,
-                    start_reg + reg_offset,
-                )?;
-            }
-            program.emit_insn(Insn::RowId {
-                cursor_id: main_table_cursor_id,
-                dest: start_reg + num_regs - 1,
-            });
-            program.emit_insn(Insn::IdxDelete {
-                start_reg,
-                num_regs,
-                cursor_id: index_cursor_id,
-                raise_error_if_no_matching_entry: true,
-            });
-            if let Some(label) = skip_delete_label {
-                program.preassign_label_to_next_insn(label);
-            }
+            cx.run(EndGuard(guard));
         }
 
         // Emit update in the CDC table if necessary (before DELETE updated the table)
@@ -948,10 +864,11 @@ fn emit_delete_insns_when_triggers_present(
     let skip_not_found_label = program.allocate_label();
 
     // Skip if row with rowid pulled from the rowset does not exist in the table.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
+    Scope::new(program).run(SeekRow {
+        cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+        rowid: Val::seam_from_register(rowid_reg),
+        form: SeekForm::NotExists,
+        if_missing: Target::seam_from_label(skip_not_found_label),
     });
 
     let table_reference: *const JoinedTable = table_references.joined_tables().first().unwrap();
@@ -1041,10 +958,11 @@ fn emit_delete_insns_when_triggers_present(
     }
 
     // BEFORE DELETE Triggers may have altered the btree so we need to seek again.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
+    Scope::new(program).run(SeekRow {
+        cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+        rowid: Val::seam_from_register(rowid_reg),
+        form: SeekForm::NotExists,
+        if_missing: Target::seam_from_label(skip_not_found_label),
     });
 
     emit_delete_row_common(
