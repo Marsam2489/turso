@@ -20,9 +20,12 @@ pub mod schema_change;
 pub mod schema_memory;
 pub mod statement;
 pub mod table_rows;
+pub mod table_storage;
 mod val;
+pub mod validate;
 
 pub use row::{EmitRow, RowBuffer, Value};
+pub use val::DeclareVal;
 pub use val::{NewConstant, NewVal, OpenCursor, Store, Val, Vals};
 
 use crate::vdbe::builder::ProgramBuilder;

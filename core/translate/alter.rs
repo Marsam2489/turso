@@ -8,6 +8,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::index_build::{BuildIndex, Target};
 use crate::ops::schema_change::{CookieFlag, SetSchemaCookie};
 use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::validate::{Then, WhenTableHasRows};
 use crate::ops::Scope;
 use crate::schema::RelationKind;
 use crate::sync::Arc;
@@ -288,15 +289,10 @@ fn emit_halt_if_table_has_rows(
     database_id: usize,
     message: &str,
 ) -> Result<()> {
-    emit_if_table_has_rows(program, original_btree, database_id, |program| {
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 1,
-            description: message.to_string(),
-            on_error: None,
-            description_reg: None,
-        });
-        Ok(())
+    Scope::new(program).run(WhenTableHasRows {
+        table: original_btree,
+        db: database_id,
+        then: Then::Halt(message.to_string()),
     })
 }
 
@@ -317,41 +313,16 @@ fn emit_add_column_custom_type_default_check(
         .schema()
         .resolve_type(&column.ty_str, original_btree.is_strict)?;
     if let (Some(default_expr), Some(_)) = (column.default.as_ref(), custom_type) {
-        emit_if_table_has_rows(program, original_btree, database_id, |program| {
-            let default_reg = program.alloc_register();
-            crate::translate::expr::emit_encoded_default(
-                program,
+        Scope::new(program).run(WhenTableHasRows {
+            table: original_btree,
+            db: database_id,
+            then: Then::EncodeDefault {
                 column,
-                default_expr,
-                &original_btree.name,
-                default_reg,
+                default: default_expr,
                 resolver,
-            )
+            },
         })?;
     }
-    Ok(())
-}
-
-/// Emits `body` so that it runs only when the table has at least one row.
-fn emit_if_table_has_rows(
-    program: &mut ProgramBuilder,
-    original_btree: &Arc<BTreeTable>,
-    database_id: usize,
-    body: impl FnOnce(&mut ProgramBuilder) -> Result<()>,
-) -> Result<()> {
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
-    program.emit_insn(Insn::OpenRead {
-        cursor_id,
-        root_page: original_btree.root_page,
-        db: database_id,
-    });
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
-    });
-    body(program)?;
-    program.preassign_label_to_next_insn(skip_label);
     Ok(())
 }
 
@@ -2731,7 +2702,9 @@ fn translate_rename_virtual_table(
             statement: input,
         }),
     )?;
-    let schema_cur = cmd_context.sqlite_schema_cursor(program);
+    // The statement has always opened sqlite_schema here, also for a
+    // catalog that wrote no row of it.
+    schema::statement_schema_table(program, &cmd_context);
 
     // Bump schema cookie
     Scope::new(program).run(SetSchemaCookie {
@@ -2747,9 +2720,7 @@ fn translate_rename_virtual_table(
         to: new_name_norm,
     });
 
-    program.emit_insn(Insn::Close {
-        cursor_id: schema_cur,
-    });
+    cmd_context.close_sqlite_schema_cursor(program);
     program.emit_insn(Insn::Close {
         cursor_id: vtab_cur,
     });

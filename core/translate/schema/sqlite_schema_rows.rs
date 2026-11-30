@@ -104,7 +104,7 @@ fn emit_create_table_rows(
             entry_type: SchemaEntryType::Table,
             name: &stored_name,
             tbl_name: &stored_name,
-            root_page: root_page_in(table.root_reg),
+            root_page: Value::Of(table.root),
             sql: Some(sql),
         },
     )?;
@@ -117,7 +117,7 @@ fn emit_create_table_rows(
                 entry_type: SchemaEntryType::Index,
                 name: &index.name,
                 tbl_name: &stored_name,
-                root_page: root_page_in(index.root_reg),
+                root_page: Value::Of(index.root),
                 sql: None,
             },
         )?;
@@ -215,7 +215,7 @@ fn emit_create_sequence_row(
             entry_type: SchemaEntryType::Table,
             name: &backing_table_name,
             tbl_name: &backing_table_name,
-            root_page: root_page_in(sequence.root_reg),
+            root_page: Value::Of(sequence.root),
             sql: Some(sequence_backing_table_sql(&stored_name)),
         },
     )
@@ -242,15 +242,15 @@ fn emit_delete_sequence_row(
 }
 
 /// Deletes the `sqlite_schema` row of the table `backing_table_name` of a
-/// sequence, with a scan of the open cursor `sqlite_schema_cursor_id`.
+/// sequence, with a scan of `schema_table`.
 pub(crate) fn emit_delete_sequence_backing_table_row(
     program: &mut ProgramBuilder,
-    sqlite_schema_cursor_id: usize,
+    schema_table: &PlainTable,
     backing_table_name: String,
 ) {
     let deleted = delete_sequence_backing_table_row(
         &mut Scope::new(program),
-        &schema_table_over(sqlite_schema_cursor_id),
+        schema_table,
         backing_table_name,
     );
     assert!(
@@ -528,7 +528,7 @@ fn emit_create_materialized_view_row(
             entry_type: SchemaEntryType::View,
             name: &stored_name,
             tbl_name: &stored_name,
-            root_page: root_page_in(view.root_reg),
+            root_page: Value::Of(view.root),
             sql: Some(sql),
         },
     )
@@ -547,7 +547,7 @@ fn emit_drop_view_row(
     let schema_table = statement_schema_table(program, ctx);
     // Each view that the statement drops reads its rowid into this one
     // register of the statement.
-    let rowid = Val::seam_from_register(ctx.sqlite_schema_rowid_reg(program));
+    let rowid = ctx.sqlite_schema_rowid(program);
 
     let cx = &mut Scope::new(program);
     let name = cx.run(NewVal(Value::Text(
@@ -911,46 +911,6 @@ struct InternalTable {
     root_page: Val,
 }
 
-/// Writes a new row of `sqlite_schema` through the open cursor
-/// `sqlite_schema_cursor_id`. `root_page_reg` is the register that holds
-/// the root page of the object, or 0 for an object with no B-tree, which
-/// gets the root page 0. `cdc_table_cursor_id` is the open cursor of the
-/// capture table, when the row is captured.
-///
-/// For the callers that emit bytecode by hand. Code that runs operations
-/// uses [`AddRow`].
-#[allow(clippy::too_many_arguments)]
-pub fn emit_schema_entry(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    sqlite_schema_cursor_id: usize,
-    cdc_table_cursor_id: Option<usize>,
-    entry_type: SchemaEntryType,
-    name: &str,
-    tbl_name: &str,
-    root_page_reg: usize,
-    sql: Option<String>,
-) -> Result<()> {
-    let capture = cdc_table_cursor_id
-        .map(|cursor_id| Capture::over(resolver, OpenCursor::seam_from_cursor_id(cursor_id)));
-    add_schema_row(
-        &mut Scope::new(program),
-        &schema_table_over(sqlite_schema_cursor_id),
-        capture.as_ref(),
-        SchemaRow {
-            entry_type,
-            name,
-            tbl_name,
-            root_page: if root_page_reg == 0 {
-                Value::Int(0)
-            } else {
-                root_page_in(root_page_reg)
-            },
-            sql,
-        },
-    )
-}
-
 /// Adds a row to `sqlite_schema`.
 pub(crate) fn add_schema_row(
     cx: &mut Scope<'_>,
@@ -982,12 +942,6 @@ pub(crate) struct SchemaRow<'a> {
     pub(crate) root_page: Value,
     /// `None` for an automatic index.
     pub(crate) sql: Option<String>,
-}
-
-/// The root page that the statement put in the register `root_reg`, for a
-/// row of `sqlite_schema`.
-pub(crate) fn root_page_in(root_reg: usize) -> Value {
-    Value::Of(Val::seam_from_register(root_reg))
 }
 
 /// The positions of the columns of `sqlite_schema`.

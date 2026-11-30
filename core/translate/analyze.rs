@@ -8,14 +8,14 @@ use crate::{
     function::{Func, FuncCtx, ScalarFunc},
     ops::{
         schema_change::{CookieFlag, ReloadSchemaRows, SetSchemaCookie},
-        Scope,
+        Scope, Val, Value,
     },
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
     translate::{
         catalog::CatalogContext,
         emitter::Resolver,
-        schema::{emit_schema_entry, open_sqlite_schema_for_write, SchemaEntryType},
+        schema::{add_schema_row, open_schema_table, SchemaEntryType, SchemaRow},
     },
     util::normalize_ident,
     vdbe::{
@@ -228,19 +228,22 @@ pub fn translate_analyze(
         )?);
         sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
 
-        let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
+        let schema_table = open_schema_table(program, resolver, database_id);
 
         // Add the table entry to sqlite_schema
-        emit_schema_entry(
-            program,
-            resolver,
-            sqlite_schema_cursor_id,
+        add_schema_row(
+            &mut Scope::new(program),
+            &schema_table,
             None,
-            SchemaEntryType::Table,
-            "sqlite_stat1",
-            "sqlite_stat1",
-            table_root_reg,
-            Some(sql.to_string()),
+            SchemaRow {
+                entry_type: SchemaEntryType::Table,
+                name: "sqlite_stat1",
+                tbl_name: "sqlite_stat1",
+                // The code below opens the new table by hand through this
+                // register.
+                root_page: Value::Of(Val::seam_from_register(table_root_reg)),
+                sql: Some(sql.to_string()),
+            },
         )?;
 
         let parse_schema_where_clause =

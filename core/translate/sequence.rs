@@ -21,9 +21,13 @@ use std::sync::Arc;
 use crate::ast;
 use crate::bail_parse_error;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
-use crate::ops::schema_change::{CookieFlag, SetSchemaCookie};
+use crate::ops::plain_rows::{OpenPlainTable, PlainTable, Root};
+use crate::ops::schema_change::{CookieFlag, NewBtree, ReloadSchemaRows, SetSchemaCookie};
 use crate::ops::schema_memory::ChangeSchemaInMemory;
-use crate::ops::Scope;
+use crate::ops::table_storage::{
+    AddRowKeyedByFirstColumn, ClosePlainTable, DestroyBtreeReportingMove,
+};
+use crate::ops::{Scope, Val, Value};
 use crate::schema::{
     BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
     SQLITE_SEQUENCE_TABLE_NAME,
@@ -34,8 +38,8 @@ use crate::translate::expr::functions::{names_mangled_sequence, qualify_sequence
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::schema;
 use crate::translate::schema::{
-    emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
-    SchemaEntryType,
+    add_schema_row, emit_delete_sequence_backing_table_row, open_schema_table, SchemaEntryType,
+    SchemaRow,
 };
 use crate::translate::trigger_exec::rewrite_select_expressions;
 use crate::util::{escape_sql_string_literal, normalize_ident};
@@ -78,7 +82,7 @@ pub fn emit_sequence_backing_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
-    sqlite_schema_cursor_id: usize,
+    schema_table: &PlainTable,
     seq_name: &str,
     start: i64,
     increment: i64,
@@ -87,24 +91,29 @@ pub fn emit_sequence_backing_table(
     cycle: bool,
 ) -> Result<()> {
     let backing_table_name = sequence_backing_table_name(seq_name);
-    let table_root_reg = emit_create_sequence_btree(program, database_id);
-    emit_schema_entry(
-        program,
-        resolver,
-        sqlite_schema_cursor_id,
+    let cx = &mut Scope::new(program);
+    let table_root = cx.run(NewBtree {
+        db: database_id,
+        flags: CreateBTreeFlags::new_table(),
+    });
+    add_schema_row(
+        cx,
+        schema_table,
         None,
-        SchemaEntryType::Table,
-        &backing_table_name,
-        &backing_table_name,
-        table_root_reg,
-        Some(sequence_backing_table_sql(seq_name)),
+        SchemaRow {
+            entry_type: SchemaEntryType::Table,
+            name: &backing_table_name,
+            tbl_name: &backing_table_name,
+            root_page: Value::Of(table_root),
+            sql: Some(sequence_backing_table_sql(seq_name)),
+        },
     )?;
     emit_sequence_initial_row(
         program,
         resolver,
         database_id,
         seq_name,
-        table_root_reg,
+        table_root,
         start,
         increment,
         min_value,
@@ -113,20 +122,8 @@ pub fn emit_sequence_backing_table(
     )
 }
 
-/// Emits the creation of the B-tree of a sequence's backing table. Returns
-/// the register that holds its root page.
-fn emit_create_sequence_btree(program: &mut ProgramBuilder, database_id: usize) -> usize {
-    let table_root_reg = program.alloc_register();
-    program.emit_insn(Insn::CreateBtree {
-        db: database_id,
-        root: table_root_reg,
-        flags: CreateBTreeFlags::new_table(),
-    });
-    table_root_reg
-}
-
 /// Inserts the initial row into the new backing table of sequence
-/// `seq_name`, whose root page is in `table_root_reg`, and emits the
+/// `seq_name`, whose root page is `table_root`, and emits the
 /// ParseSchema that reads the table's `sqlite_schema` row.
 #[allow(clippy::too_many_arguments)]
 fn emit_sequence_initial_row(
@@ -134,7 +131,7 @@ fn emit_sequence_initial_row(
     resolver: &Resolver,
     database_id: usize,
     seq_name: &str,
-    table_root_reg: usize,
+    table_root: Val,
     start: i64,
     increment: i64,
     min_value: i64,
@@ -151,74 +148,36 @@ fn emit_sequence_initial_row(
         0,
         false,
     )?);
-    let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: seq_cursor_id,
-        root_page: RegisterOrLiteral::Register(table_root_reg),
+    let cx = &mut Scope::new(program);
+    let seq_table = cx.run(OpenPlainTable {
+        table: seq_btree,
         db: database_id,
+        root: Root::Of(table_root),
     });
+    // `value` is the INTEGER PRIMARY KEY of the table, so the start value
+    // is the rowid of the row too.
+    cx.run(AddRowKeyedByFirstColumn {
+        table: &seq_table,
+        values: vec![
+            Value::Int(start),
+            // is_called = false
+            Value::Int(0),
+            Value::Int(start),
+            Value::Int(increment),
+            Value::Int(min_value),
+            Value::Int(max_value),
+            Value::Int(if cycle { 1 } else { 0 }),
+        ],
+        reported_as: seq_name.to_string(),
+    });
+    cx.run(ClosePlainTable(seq_table));
 
-    let base_reg = program.alloc_registers(7);
-    program.emit_insn(Insn::Integer {
-        dest: base_reg,
-        value: start,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 1,
-        value: 0, // is_called = false
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 2,
-        value: start,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 3,
-        value: increment,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 4,
-        value: min_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 5,
-        value: max_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 6,
-        value: if cycle { 1 } else { 0 },
-    });
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(base_reg),
-        count: 7,
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    // value is INTEGER PRIMARY KEY (= rowid alias), so use start value as key.
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: base_reg, // base_reg holds the start value
-        record_reg,
-        flag: InsertFlags::new()
-            .require_seek()
-            .skip_last_rowid()
-            .skip_all_change_counts(),
-        table_name: seq_name.to_string(),
-    });
-
-    program.emit_insn(Insn::Close {
-        cursor_id: seq_cursor_id,
-    });
-
-    // ParseSchema to add the backing table to Schema.tables
+    // Load the backing table into the in-memory schema.
     let escaped = escape_sql_string_literal(&backing_table_name);
-    program.emit_insn(Insn::ParseSchema {
+    cx.run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(format!("name = '{escaped}'")),
-        trigger_target_database_id: None,
+        filter: Some(format!("name = '{escaped}'")),
+        trigger_target_db: None,
     });
 
     Ok(())
@@ -1098,14 +1057,17 @@ pub fn translate_create_sequence(
     // B-tree. A catalog that writes a row for the sequence finds the cursor
     // open.
     cmd_context.sqlite_schema_cursor(program);
-    let root_reg = emit_create_sequence_btree(program, database_id);
+    let root = Scope::new(program).run(NewBtree {
+        db: database_id,
+        flags: CreateBTreeFlags::new_table(),
+    });
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
         &CatalogCmd::CreateSequence(CreateSequence {
             namespace: namespace.id,
             name: &normalized_name,
-            root_reg,
+            root,
         }),
     )?;
     emit_sequence_initial_row(
@@ -1113,7 +1075,7 @@ pub fn translate_create_sequence(
         resolver,
         database_id,
         &mangled_seq_name,
-        root_reg,
+        root,
         seq.start_value,
         seq.increment_by,
         seq.min_value,
@@ -1165,11 +1127,10 @@ pub(crate) fn emit_drop_sequence_cleanup(
     let Some(root_page) = sequence_backing_table_root_page(resolver, namespace, seq_name) else {
         return Ok(false);
     };
-    let sqlite_schema_cursor_id =
-        open_sqlite_schema_for_write(program, resolver, namespace.database_id);
+    let schema_table = open_schema_table(program, resolver, namespace.database_id);
     emit_delete_sequence_backing_table_row(
         program,
-        sqlite_schema_cursor_id,
+        &schema_table,
         sequence_backing_table_name(&resolver.mangle_name(namespace, seq_name)),
     );
     emit_destroy_sequence(program, namespace, seq_name, root_page);
@@ -1203,12 +1164,10 @@ fn emit_destroy_sequence(
     seq_name: &str,
     root_page: i64,
 ) {
-    let former_root_reg = program.alloc_register();
-    program.emit_insn(Insn::Destroy {
+    // Nothing reads the page number that the instruction reports.
+    Scope::new(program).run(DestroyBtreeReportingMove {
         db: namespace.database_id,
         root: root_page,
-        former_root_reg,
-        is_temp: 0,
     });
 
     // Remove from the in-memory schema (sequences + tables maps)

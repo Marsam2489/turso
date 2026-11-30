@@ -115,16 +115,6 @@ pub struct Capture<'r, 's> {
     cursor: usize,
 }
 
-impl<'r, 's> Capture<'r, 's> {
-    /// The capture table that `cursor` is open on.
-    pub fn over(resolver: &'r Resolver<'s>, cursor: OpenCursor) -> Self {
-        Self {
-            resolver,
-            cursor: cursor.cursor,
-        }
-    }
-}
-
 /// Opens the table of change data capture, for a statement that changes
 /// the table `changed_table` of database `db`.
 ///
@@ -1037,5 +1027,13 @@ fn table_of_cursor(program: &ProgramBuilder, cursor: usize) -> Arc<BTreeTable> {
     match program.get_cursor_type(cursor) {
         Some(CursorType::BTreeTable(table)) => Arc::clone(table),
         _ => panic!("the cursor of a plain table is a cursor of a B-tree table"),
+    }
+}
+
+impl PlainTable {
+    /// The cursor of the table, for the lowering of an operation in another
+    /// file of this folder.
+    pub(super) fn cursor(&self) -> usize {
+        self.cursor
     }
 }

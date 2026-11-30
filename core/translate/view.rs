@@ -5,12 +5,15 @@ use crate::dialect::{
 };
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::ops::plain_rows::{DeleteRows, Filler, Reads, RowidRead, Stop, Test};
+use crate::ops::plain_rows::{
+    DeleteRows, Filler, OpenPlainTable, Reads, Root, RowidRead, Stop, Test,
+};
 use crate::ops::schema_change::{
     CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
 };
 use crate::ops::schema_memory::ChangeSchemaInMemory;
-use crate::ops::{NewVal, Scope, Val, Value};
+use crate::ops::table_storage::FillMaterializedView;
+use crate::ops::{NewVal, Scope, Value};
 use crate::schema::alter_table::qualify_select_table_refs;
 use crate::schema::view::{extract_view_columns, referenced_tables};
 use crate::schema::{BTreeCharacteristics, BTreeTable, Schema, SchemaObjectType};
@@ -27,7 +30,6 @@ use crate::util::{
     escape_sql_string_literal, normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{Insn, RegisterOrLiteral};
 use crate::{bail_parse_error, Connection, Result};
 
 fn validate_materialized(
@@ -163,11 +165,8 @@ pub fn translate_create_materialized_view(
 
     // Create a btree for storing the materialized view state
     // This btree will hold the materialized rows (row_id -> values)
-    let view_root_reg = program.alloc_register();
-
-    program.emit_insn(Insn::CreateBtree {
+    let view_root = Scope::new(program).run(NewBtree {
         db: database_id,
-        root: view_root_reg,
         flags: CreateBTreeFlags::new_table(),
     });
 
@@ -184,45 +183,28 @@ pub fn translate_create_materialized_view(
         None,
     ));
 
-    // Allocate a cursor for writing to the view's btree during population
-    let view_cursor_id =
-        program.alloc_cursor_id(crate::vdbe::builder::CursorType::BTreeTable(view_table));
-
-    // Open the cursor to the view's btree
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: view_cursor_id,
-        root_page: RegisterOrLiteral::Register(view_root_reg),
+    // Open the view's btree, for the write of its rows during population
+    let cx = &mut Scope::new(program);
+    let view_storage = cx.run(OpenPlainTable {
+        table: view_table,
         db: database_id,
+        root: Root::Of(view_root),
     });
 
     // Clear any existing data in the btree
     // This is important because if we're reusing a page that previously held
     // a materialized view, there might be old data still there
     // We need to start with a clean slate
-    let clear_loop_label = program.allocate_label();
-    let clear_done_label = program.allocate_label();
-
-    // Rewind to the beginning of the btree
-    program.emit_insn(Insn::Rewind {
-        cursor_id: view_cursor_id,
-        pc_if_empty: clear_done_label,
-    });
-
-    // Loop to delete all rows
-    program.preassign_label_to_next_insn(clear_loop_label);
-    program.emit_insn(Insn::Delete {
-        cursor_id: view_cursor_id,
-        table_name: normalized_view_name.clone(),
-        is_part_of_update: false,
-    });
-    program.emit_insn(Insn::Next {
-        cursor_id: view_cursor_id,
-        pc_if_next: clear_loop_label,
-        fullscan: false,
-        is_index: false,
-    });
-
-    program.preassign_label_to_next_insn(clear_done_label);
+    cx.run(DeleteRows {
+        table: &view_storage,
+        tests: vec![],
+        or_tests: None,
+        reads: Reads::EachBeforeItsTest,
+        rowid: RowidRead::No,
+        filler: Filler::None,
+        stop: Stop::AtTheEnd,
+        capture: None,
+    })?;
 
     let cmd_context = CmdContext::new(&connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
@@ -234,7 +216,7 @@ pub fn translate_create_materialized_view(
             written_name: &view_name.name,
             columns,
             select: select_stmt,
-            root_reg: view_root_reg,
+            root: view_root,
         }),
     )?;
 
@@ -310,9 +292,9 @@ pub fn translate_create_materialized_view(
     });
 
     // Populate the materialized view
-    let cursor_info = vec![(view_key, view_cursor_id)];
-    program.emit_insn(Insn::PopulateMaterializedViews {
-        cursors: cursor_info,
+    Scope::new(program).run(FillMaterializedView {
+        view: view_key,
+        table: &view_storage,
     });
 
     program.epilogue(resolver.schema());
@@ -623,7 +605,7 @@ pub fn translate_drop_view(
     // so their sqlite_schema rows are deleted here and not by the catalog.
     let schema_table = statement_schema_table(program, &cmd_context);
     // Each delete of the statement reads its rowid into this one register.
-    let rowid = Val::seam_from_register(cmd_context.sqlite_schema_rowid_reg(program));
+    let rowid = cmd_context.sqlite_schema_rowid(program);
 
     // One scan for each state table: it deletes the row of the table and
     // the row of the index of the table.

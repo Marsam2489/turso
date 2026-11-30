@@ -4,9 +4,8 @@ mod sqlite_schema_rows;
 pub use sqlite_schema_rows::SqliteCatalog;
 pub(crate) use sqlite_schema_rows::{
     add_schema_row, alloc_sqlite_schema_cursor, column as sqlite_schema_column,
-    emit_delete_sequence_backing_table_row, emit_open_sqlite_schema_cursor, emit_schema_entry,
-    open_schema_table, open_sqlite_schema_for_write, statement_schema_table, SchemaEntryType,
-    SchemaRow,
+    emit_delete_sequence_backing_table_row, emit_open_sqlite_schema_cursor, open_schema_table,
+    open_sqlite_schema_for_write, statement_schema_table, SchemaEntryType, SchemaRow,
 };
 
 use crate::dialect::{
@@ -28,7 +27,7 @@ use crate::ops::schema_change::{
     CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
 };
 use crate::ops::schema_memory::ChangeSchemaInMemory;
-use crate::ops::{NewConstant, Scope, Value as RowValue};
+use crate::ops::{NewConstant, Scope, Val, Value as RowValue};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
@@ -1502,7 +1501,7 @@ pub fn translate_create_table(
     for column in table.columns() {
         check_default_type(column, resolver)?;
     }
-    let index_regs = collect_autoindexes(&table, program)?;
+    let automatic_index_count = count_autoindexes(&table)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
     // checks, and that fails on a RAISE outside a trigger. The SELECT reads STORED
@@ -1524,27 +1523,17 @@ pub fn translate_create_table(
         }
     }
 
-    if let Some(index_regs) = index_regs.as_ref() {
-        for index_reg in index_regs.iter() {
-            program.emit_insn(Insn::CreateBtree {
-                db: database_id,
-                root: *index_reg,
-                flags: CreateBTreeFlags::new_index(),
-            });
-        }
-    }
-
-    let automatic_indexes: Vec<AutomaticIndex> = index_regs
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(idx, root_reg)| AutomaticIndex {
+    let automatic_indexes: Vec<AutomaticIndex> = (0..automatic_index_count)
+        .map(|idx| AutomaticIndex {
             name: format!(
                 "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{}",
                 mangled_tbl_name,
                 idx + 1
             ),
-            root_reg,
+            root: Scope::new(program).run(NewBtree {
+                db: database_id,
+                flags: CreateBTreeFlags::new_index(),
+            }),
         })
         .collect();
     let text = if let Some(ref info) = ctas_info {
@@ -1567,7 +1556,9 @@ pub fn translate_create_table(
             body: &body,
             table: &table,
             text,
-            root_reg: table_root_reg,
+            // The fill of CREATE TABLE AS SELECT, which is written by hand,
+            // opens the table through this register.
+            root: Val::seam_from_register(table_root_reg),
             automatic_indexes: &automatic_indexes,
         }),
     )?;
@@ -1586,12 +1577,12 @@ pub fn translate_create_table(
                 .is_some()
         });
         if !already_exists {
-            let sqlite_schema_cursor_id = cmd_context.sqlite_schema_cursor(program);
+            let schema_table = statement_schema_table(program, &cmd_context);
             crate::translate::sequence::emit_sequence_backing_table(
                 program,
                 resolver,
                 database_id,
-                sqlite_schema_cursor_id,
+                &schema_table,
                 &autoinc_seq_name,
                 1,        // start
                 1,        // increment
@@ -1777,20 +1768,15 @@ pub const SQLITE_TABLEID: &str = "sqlite_schema";
 /// The position of the column `name` of `sqlite_sequence`.
 const SQLITE_SEQUENCE_NAME_COLUMN: usize = 0;
 
-/// Check if an automatic PRIMARY KEY index is required for the table.
-/// If so, create a register for the index root page and return it.
+/// The number of automatic indexes that the PRIMARY KEY and UNIQUE
+/// constraints of the table need.
 ///
-/// An automatic PRIMARY KEY index is not required if:
+/// A PRIMARY KEY needs no index when:
 /// - The table has no PRIMARY KEY
 /// - The table has a single-column PRIMARY KEY whose typename is _exactly_ "INTEGER" e.g. not "INT".
 ///   In this case, the PRIMARY KEY column becomes an alias for the rowid.
-///
-/// Otherwise, an automatic PRIMARY KEY index is required.
-fn collect_autoindexes(
-    table: &BTreeTable,
-    program: &mut ProgramBuilder,
-) -> Result<Option<Vec<usize>>> {
-    let mut regs: Vec<usize> = Vec::new();
+fn count_autoindexes(table: &BTreeTable) -> Result<usize> {
+    let mut count = 0;
 
     // include UNIQUE singles, include PK single only if not rowid alias
     for us in table.unique_sets.iter().filter(|us| us.columns.len() == 1) {
@@ -1810,7 +1796,7 @@ fn collect_autoindexes(
         };
 
         if needs_index {
-            regs.push(program.alloc_register());
+            count += 1;
         }
     }
 
@@ -1818,13 +1804,9 @@ fn collect_autoindexes(
         if !table.has_rowid && _us.is_primary_key {
             continue;
         }
-        regs.push(program.alloc_register());
+        count += 1;
     }
-    if regs.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(regs))
-    }
+    Ok(count)
 }
 
 fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImpl>) -> String {

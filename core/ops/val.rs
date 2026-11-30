@@ -125,3 +125,22 @@ impl Vals {
         Self { start, count }
     }
 }
+
+/// Gives a new register that has no value yet, and its handle. A later
+/// operation writes it, for example a scan that reads a rowid into it with
+/// `RowidRead::Into`.
+///
+/// For a register that more than one operation of a statement writes.
+/// Sites: the register that each delete of a view row of one statement
+/// reads the rowid into (`CmdContext` in `core/dialect/catalog.rs`).
+pub struct DeclareVal;
+
+impl Operation for DeclareVal {
+    type Output = Val;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Val {
+        Val {
+            reg: program.alloc_register(),
+        }
+    }
+}
