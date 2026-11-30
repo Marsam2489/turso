@@ -6,14 +6,14 @@ use crate::ast::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcChange, CdcRow, ChildrenWithKey, ConstraintHalt,
-    ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EndConflict, EndGuard, EntryRowid,
-    Failed, FireActions, FireTriggers, FkStep, ForeignKeyReport, ForeignKeysOnDelete, FoundRowid,
-    InIndex, IndexKey, IndexLookupForm, IndexRecord, InsertIndexEntry, Key, KeyOf, NotNullReport,
-    NullKey, OldRow, OnError, OnIgnore, ParentLookup, PrepareActions, ProbeRowid, ProbeUniqueIndex,
-    RecordPlace, RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow,
-    SameRowCollation, SeekForm, SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
+    ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EntryRowid, Failed, FireActions,
+    FireTriggers, FkStep, ForeignKeyReport, ForeignKeysOnDelete, FoundRowid, InIndex, IndexKey,
+    IndexLookupForm, IndexRecord, InsertIndexEntry, Key, KeyOf, NotNullReport, NullKey, OldRow,
+    OnError, OnIgnore, ParentLookup, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace,
+    RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow, SameRowCollation,
+    SeekForm, SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
 };
-use crate::ops::{Jump, OpenCursor, Scope, Store, Target, Val, Vals, Value};
+use crate::ops::{Jump, OpenCursor, Opens, Scope, Store, Target, Val, Vals, Value};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
@@ -1491,28 +1491,29 @@ fn emit_commit_phase(
             },
             resolver,
         })?;
-        let guard = cx.run(SkipUnlessMember(member));
-        // Build [key cols..., rowid] from insertion registers
-        let key = cx.run(IndexKey {
-            index,
-            of: KeyOf::Image {
-                row: &new_row,
-                table: ctx.table,
-                rowid_alias: RowidAliasValue::InRowid,
-            },
-            resolver,
-        })?;
-        let record = cx.run(IndexRecord {
-            key,
-            index,
-            place: RecordPlace::New,
-        });
-        cx.run(InsertIndexEntry {
-            cursor: OpenCursor::seam_from_cursor_id(idx_cursor_id),
-            key,
-            record,
-        });
-        cx.run(EndGuard(guard));
+        cx.run(SkipUnlessMember(member).over(|cx| -> Result<()> {
+            // Build [key cols..., rowid] from insertion registers
+            let key = cx.run(IndexKey {
+                index,
+                of: KeyOf::Image {
+                    row: &new_row,
+                    table: ctx.table,
+                    rowid_alias: RowidAliasValue::InRowid,
+                },
+                resolver,
+            })?;
+            let record = cx.run(IndexRecord {
+                key,
+                index,
+                place: RecordPlace::New,
+            });
+            cx.run(InsertIndexEntry {
+                cursor: OpenCursor::seam_from_cursor_id(idx_cursor_id),
+                key,
+                record,
+            });
+            Ok(())
+        }))?;
     }
     Ok(())
 }
@@ -3053,83 +3054,82 @@ fn emit_pk_uniqueness_check(
         });
         let primary_key = Vals::seam_from_registers(pk_regs, ctx.table.primary_key_columns.len());
         let mut cx = Scope::new(program);
-        let conflict = cx.run(ProbeUniqueIndex {
-            cursor: ctx.table_cursor(),
-            key: primary_key,
-            only_if: None,
-            found: FoundRowid::NotRead,
-            own: None,
-        });
-        if let Some(position) = position.or(upsert_catch_all) {
-            cx.run(Jump(preflight.upsert_handler(position)));
-        } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
-            cx.run(Jump(ctx.row_done()));
-        } else {
-            cx.run(ConstraintHalt {
-                failed: Failed::PrimaryKey {
-                    table: ctx.table,
-                    key: primary_key,
-                    resolver,
-                },
-                on_error: OnError::OfMode(preflight.effective_on_conflict),
-            })?;
-        }
-        cx.run(EndConflict(conflict));
-        return Ok(());
+        return cx.run(
+            ProbeUniqueIndex {
+                cursor: ctx.table_cursor(),
+                key: primary_key,
+                only_if: None,
+                found: FoundRowid::NotRead,
+                own: None,
+            }
+            .over(|cx| -> Result<()> {
+                if let Some(position) = position.or(upsert_catch_all) {
+                    cx.run(Jump(preflight.upsert_handler(position)));
+                } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
+                    cx.run(Jump(ctx.row_done()));
+                } else {
+                    cx.run(ConstraintHalt {
+                        failed: Failed::PrimaryKey {
+                            table: ctx.table,
+                            key: primary_key,
+                            resolver,
+                        },
+                        on_error: OnError::OfMode(preflight.effective_on_conflict),
+                    })?;
+                }
+                Ok(())
+            }),
+        );
     }
 
     let new_rowid = insertion.rowid();
     let conflict_rowid = ctx.conflict_rowid();
-    let conflict = Scope::new(program).run(ProbeRowid {
-        cursor: ctx.table_cursor(),
-        rowid: new_rowid,
-        own: None,
-    });
     let rowid_column_name = insertion.key.column_name();
 
     // Conflict on rowid: attempt to route through UPSERT if it targets the PK, otherwise raise constraint.
     // emit Halt for every case *except* when upsert handles the conflict
-    'emit_halt: {
-        if let Some(position) = position.or(upsert_catch_all) {
-            // PK conflict: the conflicting rowid is exactly the attempted key.
-            // Upsert clause takes precedence over column-level ON CONFLICT.
-            let mut cx = Scope::new(program);
-            cx.run(Store {
-                into: conflict_rowid,
-                value: Value::Of(new_rowid),
-            });
-            cx.run(Jump(preflight.upsert_handler(position)));
-            break 'emit_halt;
+    Scope::new(program).run(
+        ProbeRowid {
+            cursor: ctx.table_cursor(),
+            rowid: new_rowid,
+            own: None,
         }
-        if preflight.on_replace {
-            // copy the conflicting rowid into the key register and delete the existing row inline
-            Scope::new(program).run(Store {
-                into: conflict_rowid,
-                value: Value::Of(new_rowid),
-            });
-            emit_replace_delete_conflicting_row(program, resolver, ctx, preflight)?;
-            Scope::new(program).run(ContinueAfterConflict(&conflict));
-            break 'emit_halt;
-        }
-        if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
-            // IGNORE: skip this row entirely on PK conflict
-            Scope::new(program).run(Jump(ctx.row_done()));
-            break 'emit_halt;
-        }
-        Scope::new(program).run(ConstraintHalt {
-            failed: Failed::Rowid {
-                table: ctx.table.name.as_str(),
-                column: rowid_column_name,
-                report: RowidReport::Constraint {
-                    constraint_name: ctx.table.primary_key_constraint_name.clone(),
-                    value: new_rowid,
-                },
-            },
-            on_error: OnError::OfMode(preflight.effective_on_conflict),
-        })?;
-    }
-    Scope::new(program).run(EndConflict(conflict));
-    Ok(())
+        .with(|cx, conflict| -> Result<()> {
+            if let Some(position) = position.or(upsert_catch_all) {
+                // PK conflict: the conflicting rowid is exactly the attempted key.
+                // Upsert clause takes precedence over column-level ON CONFLICT.
+                cx.run(Store {
+                    into: conflict_rowid,
+                    value: Value::Of(new_rowid),
+                });
+                cx.run(Jump(preflight.upsert_handler(position)));
+            } else if preflight.on_replace {
+                // copy the conflicting rowid into the key register and delete the existing row inline
+                cx.run(Store {
+                    into: conflict_rowid,
+                    value: Value::Of(new_rowid),
+                });
+                emit_replace_delete_conflicting_row(cx.seam_program(), resolver, ctx, preflight)?;
+                cx.run(ContinueAfterConflict(conflict));
+            } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
+                // IGNORE: skip this row entirely on PK conflict
+                cx.run(Jump(ctx.row_done()));
+            } else {
+                cx.run(ConstraintHalt {
+                    failed: Failed::Rowid {
+                        table: ctx.table.name.as_str(),
+                        column: rowid_column_name,
+                        report: RowidReport::Constraint {
+                            constraint_name: ctx.table.primary_key_constraint_name.clone(),
+                            value: new_rowid,
+                        },
+                    },
+                    on_error: OnError::OfMode(preflight.effective_on_conflict),
+                })?;
+            }
+            Ok(())
+        }),
+    )
 }
 
 /// Emit bytecode to check index uniqueness constraint.
@@ -3167,34 +3167,30 @@ fn emit_index_uniqueness_check(
         },
         resolver,
     })?;
-    let guard = cx.run(SkipUnlessMember(member));
-    // The key of the new row, in scratch registers: the index columns, and
-    // the rowid in the last register.
-    let key = cx.run(IndexKey {
-        index,
-        of: KeyOf::Image {
-            row: &new_row,
-            table: ctx.table,
-            rowid_alias: RowidAliasValue::InRowid,
-        },
-        resolver,
-    })?;
-
-    emit_unique_index_check(
-        program,
-        ctx,
-        resolver,
-        index,
-        idx_cursor_id,
-        key,
-        position,
-        upsert_catch_all,
-        preflight,
-    )?;
-
-    // Close the partial-index skip (preflight)
-    Scope::new(program).run(EndGuard(guard));
-    Ok(())
+    cx.run(SkipUnlessMember(member).over(|cx| -> Result<()> {
+        // The key of the new row, in scratch registers: the index columns, and
+        // the rowid in the last register.
+        let key = cx.run(IndexKey {
+            index,
+            of: KeyOf::Image {
+                row: &new_row,
+                table: ctx.table,
+                rowid_alias: RowidAliasValue::InRowid,
+            },
+            resolver,
+        })?;
+        emit_unique_index_check(
+            cx.seam_program(),
+            ctx,
+            resolver,
+            index,
+            idx_cursor_id,
+            key,
+            position,
+            upsert_catch_all,
+            preflight,
+        )
+    }))
 }
 
 /// Emit bytecode for unique index conflict detection and handling.
@@ -3229,7 +3225,7 @@ fn emit_unique_index_check(
         ),
         None => preflight.on_replace,
     };
-    let conflict = Scope::new(program).run(ProbeUniqueIndex {
+    let probe = ProbeUniqueIndex {
         cursor: index_cursor,
         key: key.columns(),
         only_if: None,
@@ -3239,39 +3235,40 @@ fn emit_unique_index_check(
             FoundRowid::NotRead
         },
         own: None,
-    });
-    if let Some(position) = upsert {
-        match &preflight.upsert_actions[position].2.do_clause {
-            UpsertDo::Nothing => {
-                // Bail out without writing anything
-                Scope::new(program).run(Jump(row_done));
+    };
+    Scope::new(program).run(probe.with(|cx, conflict| -> Result<()> {
+        if let Some(position) = upsert {
+            match &preflight.upsert_actions[position].2.do_clause {
+                UpsertDo::Nothing => {
+                    // Bail out without writing anything
+                    cx.run(Jump(row_done));
+                }
+                UpsertDo::Set { .. } => {
+                    // Route to DO UPDATE: the probe captured the conflicting rowid
+                    cx.run(Jump(preflight.upsert_handler(position)));
+                }
             }
-            UpsertDo::Set { .. } => {
-                // Route to DO UPDATE: the probe captured the conflicting rowid
-                Scope::new(program).run(Jump(preflight.upsert_handler(position)));
-            }
+        } else if preflight.on_replace {
+            // REPLACE: delete conflicting row immediately, then insert eagerly.
+            emit_replace_delete_conflicting_row(cx.seam_program(), resolver, ctx, preflight)?;
+            cx.run(ContinueAfterConflict(conflict));
+        } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
+            // IGNORE: skip this row entirely on unique conflict.
+            cx.run(Jump(row_done));
+        } else {
+            // ABORT/FAIL/ROLLBACK: halt on conflict.
+            cx.run(ConstraintHalt {
+                failed: Failed::UniqueIndex {
+                    table: ctx.table,
+                    index,
+                    key: key.columns(),
+                    resolver,
+                },
+                on_error: OnError::OfMode(preflight.effective_on_conflict),
+            })?;
         }
-    } else if preflight.on_replace {
-        // REPLACE: delete conflicting row immediately, then insert eagerly.
-        emit_replace_delete_conflicting_row(program, resolver, ctx, preflight)?;
-        Scope::new(program).run(ContinueAfterConflict(&conflict));
-    } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
-        // IGNORE: skip this row entirely on unique conflict.
-        Scope::new(program).run(Jump(row_done));
-    } else {
-        // ABORT/FAIL/ROLLBACK: halt on conflict.
-        Scope::new(program).run(ConstraintHalt {
-            failed: Failed::UniqueIndex {
-                table: ctx.table,
-                index,
-                key: key.columns(),
-                resolver,
-            },
-            on_error: OnError::OfMode(preflight.effective_on_conflict),
-        })?;
-    }
-    Scope::new(program).run(EndConflict(conflict));
-    Ok(())
+        Ok(())
+    }))
 }
 
 // Preflight phase: evaluate each applicable UNIQUE constraint and probe with NoConflict.

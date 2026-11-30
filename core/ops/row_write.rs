@@ -40,7 +40,7 @@
 use super::{
     target::Target,
     val::{OpenCursor, Val, Vals},
-    Operation,
+    Operation, Part,
 };
 use crate::ast::ResolveType;
 use crate::ast::TableInternalId;
@@ -446,6 +446,12 @@ impl Operation for EndGuard {
         if let Some(skip) = self.0.skip {
             program.preassign_label_to_next_insn(skip);
         }
+    }
+}
+
+impl Part for Guard {
+    fn close(self, program: &mut ProgramBuilder) {
+        EndGuard(self).lower(program);
     }
 }
 
@@ -880,6 +886,12 @@ impl Operation for EndConflict {
 
     fn lower(self, program: &mut ProgramBuilder) {
         program.preassign_label_to_next_insn(self.0.no_conflict);
+    }
+}
+
+impl Part for Conflict {
+    fn close(self, program: &mut ProgramBuilder) {
+        EndConflict(self).lower(program);
     }
 }
 

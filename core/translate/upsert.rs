@@ -14,12 +14,12 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow, ConstraintHalt,
-    ConvertKey, DeleteIndexEntry, EndConflict, EndGuard, Failed, FireTriggers, FoundRowid, InIndex,
-    IndexKey, IndexRecord, InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow,
-    OnError, OnIgnore, ProbeRowid, ProbeUniqueIndex, RecordPlace, RowImage, RowRecord, RowSource,
-    RowidAliasValue, RowidReport, SeekForm, SeekRow, SkipUnlessMember, WriteRow,
+    ConvertKey, DeleteIndexEntry, Failed, FireTriggers, FoundRowid, InIndex, IndexKey, IndexRecord,
+    InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow, OnError, OnIgnore, ProbeRowid,
+    ProbeUniqueIndex, RecordPlace, RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport,
+    SeekForm, SeekRow, SkipUnlessMember, WriteRow,
 };
-use crate::ops::{OpenCursor, Scope, Val};
+use crate::ops::{OpenCursor, Opens, Scope, Val};
 use crate::schema::{
     BTreeTable, Column, ColumnLayout, IndexColumn, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
 };
@@ -1240,26 +1240,26 @@ pub fn emit_upsert(
     if new_rowid_reg.is_some() {
         // If equal to old rowid, the probe is skipped.
         // If another row already has rnew -> constraint
-        let mut cx = Scope::new(program);
-        let conflict = cx.run(ProbeRowid {
+        let probe = ProbeRowid {
             cursor: ctx.table_cursor(),
             rowid: final_rowid,
             own: Some(ctx.conflict_rowid()),
-        });
-        cx.run(ConstraintHalt {
-            failed: Failed::Rowid {
-                table: table.get_name(),
-                column: table
-                    .columns()
-                    .iter()
-                    .find(|c| c.is_rowid_alias())
-                    .and_then(|c| c.name.as_deref())
-                    .unwrap_or("rowid"),
-                report: RowidReport::TextOnly,
-            },
-            on_error: OnError::Given(constraint_on_error),
-        })?;
-        cx.run(EndConflict(conflict));
+        };
+        Scope::new(program).run(probe.over(|cx| {
+            cx.run(ConstraintHalt {
+                failed: Failed::Rowid {
+                    table: table.get_name(),
+                    column: table
+                        .columns()
+                        .iter()
+                        .find(|c| c.is_rowid_alias())
+                        .and_then(|c| c.name.as_deref())
+                        .unwrap_or("rowid"),
+                    report: RowidReport::TextOnly,
+                },
+                on_error: OnError::Given(constraint_on_error),
+            })
+        }))?;
     }
 
     struct PendingIndexRebuild {
@@ -1318,56 +1318,56 @@ pub fn emit_upsert(
             // Skip key computation and probe if NEW predicate false/NULL:
             // a key that fails the partial-index predicate is never inserted,
             // so it cannot conflict.
-            let probe_guard = cx.run(SkipUnlessMember(new_member));
-
-            // NEW key (use NEW rowid if present)
-            let key = cx.run(IndexKey {
-                index: &idx_meta,
-                of: KeyOf::Image {
-                    row: new_row,
-                    table: ctx.table,
-                    rowid_alias: RowidAliasValue::InColumn,
-                },
-                resolver,
-            })?;
-            let record = cx.run(IndexRecord {
-                key,
-                index: &idx_meta,
-                place: RecordPlace::New,
-            });
-
-            if idx_meta.unique {
-                // Affinity on the key columns for the NoConflict probe
-                let mut cx = Scope::new(program);
-                cx.run(ConvertKey {
-                    key,
-                    index: &idx_meta,
-                    table: ctx.table,
-                    affinities: Affinities::ByName,
-                });
-                // A hit on the row being updated is not a conflict: its old
-                // key is deleted before the new one is inserted below.
-                let conflict = cx.run(ProbeUniqueIndex {
-                    cursor: index_cursor,
-                    key: key.columns(),
-                    only_if: None,
-                    found: FoundRowid::New,
-                    own: Some(ctx.conflict_rowid()),
-                });
-                let bt = table.require_btree()?;
-                Scope::new(program).run(ConstraintHalt {
-                    failed: Failed::UniqueIndex {
-                        table: &bt,
+            let (key, record) =
+                cx.run(SkipUnlessMember(new_member).over(|cx| -> crate::Result<_> {
+                    // NEW key (use NEW rowid if present)
+                    let key = cx.run(IndexKey {
                         index: &idx_meta,
-                        key: key.columns(),
+                        of: KeyOf::Image {
+                            row: new_row,
+                            table: ctx.table,
+                            rowid_alias: RowidAliasValue::InColumn,
+                        },
                         resolver,
-                    },
-                    on_error: OnError::Given(constraint_on_error),
-                })?;
-                Scope::new(program).run(EndConflict(conflict));
-            }
+                    })?;
+                    let record = cx.run(IndexRecord {
+                        key,
+                        index: &idx_meta,
+                        place: RecordPlace::New,
+                    });
 
-            Scope::new(program).run(EndGuard(probe_guard));
+                    if idx_meta.unique {
+                        // Affinity on the key columns for the NoConflict probe
+                        cx.run(ConvertKey {
+                            key,
+                            index: &idx_meta,
+                            table: ctx.table,
+                            affinities: Affinities::ByName,
+                        });
+                        // A hit on the row being updated is not a conflict: its old
+                        // key is deleted before the new one is inserted below.
+                        let probe = ProbeUniqueIndex {
+                            cursor: index_cursor,
+                            key: key.columns(),
+                            only_if: None,
+                            found: FoundRowid::New,
+                            own: Some(ctx.conflict_rowid()),
+                        };
+                        let bt = table.require_btree()?;
+                        cx.run(probe.over(|cx| {
+                            cx.run(ConstraintHalt {
+                                failed: Failed::UniqueIndex {
+                                    table: &bt,
+                                    index: &idx_meta,
+                                    key: key.columns(),
+                                    resolver,
+                                },
+                                on_error: OnError::Given(constraint_on_error),
+                            })
+                        }))?;
+                    }
+                    Ok((key, record))
+                }))?;
 
             pending_rebuilds.push(PendingIndexRebuild {
                 cursor: index_cursor,
@@ -1386,31 +1386,34 @@ pub fn emit_upsert(
             let mut cx = Scope::new(program);
 
             // Skip delete if BEFORE predicate false/NULL
-            let delete_guard = cx.run(SkipUnlessMember(pending.before_member));
-            // DELETE old key
-            let old_key = cx.run(IndexKey {
-                index: &pending.idx_meta,
-                of: KeyOf::Image {
-                    row: &before_row,
-                    table: ctx.table,
-                    rowid_alias: RowidAliasValue::InColumn,
-                },
-                resolver,
-            })?;
-            cx.run(DeleteIndexEntry {
-                cursor,
-                key: old_key,
-            });
-            cx.run(EndGuard(delete_guard));
+            cx.run(
+                SkipUnlessMember(pending.before_member).over(|cx| -> crate::Result<()> {
+                    // DELETE old key
+                    let old_key = cx.run(IndexKey {
+                        index: &pending.idx_meta,
+                        of: KeyOf::Image {
+                            row: &before_row,
+                            table: ctx.table,
+                            rowid_alias: RowidAliasValue::InColumn,
+                        },
+                        resolver,
+                    })?;
+                    cx.run(DeleteIndexEntry {
+                        cursor,
+                        key: old_key,
+                    });
+                    Ok(())
+                }),
+            )?;
 
             // Skip insert if NEW predicate false/NULL
-            let insert_guard = cx.run(SkipUnlessMember(pending.new_member));
-            cx.run(InsertIndexEntry {
-                cursor,
-                key: pending.key,
-                record: pending.record,
-            });
-            cx.run(EndGuard(insert_guard));
+            cx.run(SkipUnlessMember(pending.new_member).over(|cx| {
+                cx.run(InsertIndexEntry {
+                    cursor,
+                    key: pending.key,
+                    record: pending.record,
+                });
+            }));
         }
     }
 

@@ -11,6 +11,7 @@
 //! implemented.
 
 pub mod aggregate;
+pub mod control;
 pub mod coroutine;
 pub mod cursor_move;
 pub mod eval;
@@ -42,6 +43,7 @@ mod val;
 pub mod validate;
 pub mod window_frame;
 
+pub use control::{Block, Opens, Part, Repeat, TryOpens};
 pub use row::{EmitRow, RowBuffer, Value};
 pub use target::{Jump, NewTarget, PlaceTarget, PlaceWith, Target};
 pub use val::{CopyVal, DeclareVal, DeclareVals};
@@ -82,5 +84,21 @@ impl<'p> Scope<'p> {
     /// that emits many rows declares one buffer and uses it for each row.
     pub fn declare_row(&mut self, columns: usize) -> RowBuffer {
         RowBuffer::declare(self.program, columns)
+    }
+
+    /// A seam of the migration: the program, for hand-written code that a
+    /// body of [`control`] calls. A body gets only a `Scope`, and the code
+    /// that it calls is not all on operations yet.
+    ///
+    /// Count the uses with `rg 'seam_program'`. The count can only go down.
+    pub fn seam_program(&mut self) -> &mut ProgramBuilder {
+        self.program
+    }
+
+    /// Adds a comment to the next instruction, for `EXPLAIN`. A comment is
+    /// not an instruction.
+    pub fn comment(&mut self, text: &'static str) {
+        let offset = self.program.offset();
+        self.program.add_comment(offset, text);
     }
 }

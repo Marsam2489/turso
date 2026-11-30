@@ -9,7 +9,7 @@
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{target::Target, val::Vals, Operation};
+use super::{target::Target, val::Vals, Operation, Part, Scope};
 use crate::{
     translate::plan::QueryDestination,
     turso_assert_eq,
@@ -82,6 +82,34 @@ impl Operation for BeginCoroutine {
             start,
             end,
         }
+    }
+}
+
+/// A coroutine with its body: [`BeginCoroutine`], the body, and
+/// [`EndCoroutine`]. The body gets the definition, to give its rows to
+/// [`CoDefinition::co`] or to record [`CoDefinition::destination`]. Gives
+/// what the body gave and the coroutine for the loop that reads its rows.
+pub struct Coroutine<B>(B);
+
+impl<B> Coroutine<B> {
+    pub fn new<R>(body: B) -> Self
+    where
+        B: FnOnce(&mut Scope<'_>, &CoDefinition) -> R,
+    {
+        Self(body)
+    }
+}
+
+impl<B, R> Operation for Coroutine<B>
+where
+    B: FnOnce(&mut Scope<'_>, &CoDefinition) -> R,
+{
+    type Output = (R, Producer);
+
+    fn lower(self, program: &mut ProgramBuilder) -> (R, Producer) {
+        let definition = BeginCoroutine.lower(program);
+        let out = (self.0)(&mut Scope::new(program), &definition);
+        (out, EndCoroutine(definition).lower(program))
     }
 }
 
@@ -236,6 +264,12 @@ impl Operation for EndRows {
         let RowLoop { head, next_row } = self.0;
         program.preassign_label_to_next_insn(next_row);
         program.emit_insn(Insn::Goto { target_pc: head });
+    }
+}
+
+impl Part for RowLoop {
+    fn close(self, program: &mut ProgramBuilder) {
+        EndRows(self).lower(program);
     }
 }
 

@@ -6,9 +6,9 @@ use crate::{
     function::AggFunc,
     ops::{
         aggregate::{AggregateFinal, AggregateRowStep, BestRow, Duplicate},
-        state::{Counter, EndSkip, SkipOffsetRow, SkipWhenTrue},
+        state::{Counter, SkipOffsetRow, SkipWhenTrue},
         subroutine::{Call, Sub},
-        Scope, Target, Val, Vals,
+        Opens, Scope, Target, Val, Vals,
     },
     schema::Table,
     translate::collate::CollationSeq,
@@ -128,65 +128,67 @@ pub fn emit_ungrouped_aggregation<'a>(
     // of returning NULL.
     if let Some(once_flag) = t_ctx.reg_nonagg_emit_once_flag {
         // If once-flag is non-zero (loop ran at least once), skip evaluation
-        let loop_read_a_row =
-            Scope::new(program).run(SkipWhenTrue(Val::seam_from_register(once_flag)));
-        // Set all table cursors to NullRow so that Column instructions return NULL
-        // instead of leaking stale values from the last scanned (but non-matching) row.
-        // Also null out coroutine output registers for CTEs/subqueries.
-        for table_ref in plan.table_references.joined_tables() {
-            let (table_cursor_id, index_cursor_id) =
-                table_ref.resolve_cursors(program, OperationMode::SELECT)?;
-            for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
-                program.emit_insn(Insn::NullRow { cursor_id });
-            }
-            if let Table::FromClauseSubquery(subquery) = &table_ref.table {
-                if let Some(start_reg) = subquery.result_columns_start_reg {
-                    let num_cols = subquery.columns.len();
-                    if num_cols > 0 {
-                        program.emit_insn(Insn::Null {
-                            dest: start_reg,
-                            dest_end: if num_cols > 1 {
-                                Some(start_reg + num_cols - 1)
-                            } else {
-                                None
-                            },
-                        });
+        let loop_read_a_row = SkipWhenTrue(Val::seam_from_register(once_flag));
+        Scope::new(program).run(loop_read_a_row.over(|cx| -> Result<()> {
+            let program = cx.seam_program();
+            // Set all table cursors to NullRow so that Column instructions return NULL
+            // instead of leaking stale values from the last scanned (but non-matching) row.
+            // Also null out coroutine output registers for CTEs/subqueries.
+            for table_ref in plan.table_references.joined_tables() {
+                let (table_cursor_id, index_cursor_id) =
+                    table_ref.resolve_cursors(program, OperationMode::SELECT)?;
+                for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
+                    program.emit_insn(Insn::NullRow { cursor_id });
+                }
+                if let Table::FromClauseSubquery(subquery) = &table_ref.table {
+                    if let Some(start_reg) = subquery.result_columns_start_reg {
+                        let num_cols = subquery.columns.len();
+                        if num_cols > 0 {
+                            program.emit_insn(Insn::Null {
+                                dest: start_reg,
+                                dest_end: if num_cols > 1 {
+                                    Some(start_reg + num_cols - 1)
+                                } else {
+                                    None
+                                },
+                            });
+                        }
                     }
                 }
             }
-        }
-        // A result column subquery that runs inside the loop last ran for a
-        // row that never reached the aggregate. Run it again so that it reads
-        // the NULL row too.
-        for subquery in output_subqueries.iter() {
-            if let SubqueryState::Evaluated {
-                evaluated_at: EvalAt::Loop(_),
-                subroutine: Some(subroutine),
-                ..
-            } = &subquery.state
-            {
-                if subquery.origin == SubqueryOrigin::SelectList {
-                    Scope::new(program).run(Call(Sub::seam_from_stored(*subroutine)));
+            // A result column subquery that runs inside the loop last ran for a
+            // row that never reached the aggregate. Run it again so that it reads
+            // the NULL row too.
+            for subquery in output_subqueries.iter() {
+                if let SubqueryState::Evaluated {
+                    evaluated_at: EvalAt::Loop(_),
+                    subroutine: Some(subroutine),
+                    ..
+                } = &subquery.state
+                {
+                    if subquery.origin == SubqueryOrigin::SelectList {
+                        Scope::new(program).run(Call(Sub::seam_from_stored(*subroutine)));
+                    }
                 }
             }
-        }
-        // Evaluate non-aggregate columns now (with cursor in invalid state, columns return NULL)
-        // Must use no_constant_opt to prevent constant hoisting which would place the label
-        // after the hoisted constants, causing infinite loops in compound selects.
-        let col_start = t_ctx.reg_result_cols_start.unwrap();
-        for (i, rc) in plan.result_columns.iter().enumerate() {
-            if !rc.contains_aggregates {
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    col_start + i,
-                    &t_ctx.resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
+            // Evaluate non-aggregate columns now (with cursor in invalid state, columns return NULL)
+            // Must use no_constant_opt to prevent constant hoisting which would place the label
+            // after the hoisted constants, causing infinite loops in compound selects.
+            let col_start = t_ctx.reg_result_cols_start.unwrap();
+            for (i, rc) in plan.result_columns.iter().enumerate() {
+                if !rc.contains_aggregates {
+                    translate_expr_no_constant_opt(
+                        program,
+                        Some(&plan.table_references),
+                        &rc.expr,
+                        col_start + i,
+                        &t_ctx.resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?;
+                }
             }
-        }
-        Scope::new(program).run(EndSkip(loop_read_a_row));
+            Ok(())
+        }))?;
     }
 
     // Emit the result row (if we didn't skip it due to HAVING or OFFSET).

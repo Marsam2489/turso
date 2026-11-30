@@ -23,7 +23,7 @@
 use super::{
     target::Target,
     val::{Val, Vals},
-    Operation,
+    Operation, Part,
 };
 use crate::{
     ast::{Expr, Literal},
@@ -63,6 +63,12 @@ impl Operation for EndSkip {
 
     fn lower(self, program: &mut ProgramBuilder) {
         program.preassign_label_to_next_insn(self.0.end);
+    }
+}
+
+impl Part for Skip {
+    fn close(self, program: &mut ProgramBuilder) {
+        EndSkip(self).lower(program);
     }
 }
 

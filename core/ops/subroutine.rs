@@ -10,7 +10,7 @@
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::Operation;
+use super::{Operation, Scope};
 use crate::vdbe::{
     builder::{ProgramBuilder, Subroutine},
     insn::Insn,
@@ -153,6 +153,53 @@ impl Operation for BeginSub {
     }
 }
 
+/// The body of a subroutine, here: [`BeginSub`], the body, and the return
+/// that `entry` asks for. A body of [`Entry::CalledOnly`] ends with
+/// [`Return`]; a body that the program also runs into ends with
+/// [`ReturnOrContinue`]. The body can return earlier too.
+pub struct SubBody<B> {
+    sub: Sub,
+    entry: Entry,
+    body: B,
+}
+
+impl Sub {
+    /// The body of this subroutine, here. See [`SubBody`].
+    pub fn body<B, R>(self, entry: Entry, body: B) -> SubBody<B>
+    where
+        B: FnOnce(&mut Scope<'_>) -> R,
+    {
+        SubBody {
+            sub: self,
+            entry,
+            body,
+        }
+    }
+}
+
+impl<B, R> Operation for SubBody<B>
+where
+    B: FnOnce(&mut Scope<'_>) -> R,
+{
+    type Output = R;
+
+    fn lower(self, program: &mut ProgramBuilder) -> R {
+        let called_only = matches!(self.entry, Entry::CalledOnly);
+        BeginSub {
+            sub: self.sub,
+            entry: self.entry,
+        }
+        .lower(program);
+        let out = (self.body)(&mut Scope::new(program));
+        if called_only {
+            Return(self.sub).lower(program);
+        } else {
+            ReturnOrContinue(self.sub).lower(program);
+        }
+        out
+    }
+}
+
 /// Goes back to the caller of the subroutine.
 pub struct Return(pub Sub);
 
@@ -220,6 +267,33 @@ impl Operation for BeginFillOnce {
             body_end,
             after,
         }
+    }
+}
+
+/// A subroutine whose body stands where it is first called, with its body:
+/// [`BeginFillOnce`], the body, and [`EndFillOnce`]. Gives what the body
+/// gave and the subroutine for the later calls.
+pub struct FillOnceBody<B>(B);
+
+impl<B> FillOnceBody<B> {
+    pub fn new<R>(body: B) -> Self
+    where
+        B: FnOnce(&mut Scope<'_>) -> R,
+    {
+        Self(body)
+    }
+}
+
+impl<B, R> Operation for FillOnceBody<B>
+where
+    B: FnOnce(&mut Scope<'_>) -> R,
+{
+    type Output = (R, Sub);
+
+    fn lower(self, program: &mut ProgramBuilder) -> (R, Sub) {
+        let fill = BeginFillOnce.lower(program);
+        let out = (self.0)(&mut Scope::new(program));
+        (out, EndFillOnce(fill).lower(program))
     }
 }
 

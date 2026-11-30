@@ -6,14 +6,14 @@ use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow, ConstraintHalt,
-    ConvertKey, CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EndConflict, EndGuard,
-    EntryRowid, Failed, FireActions, FireTriggers, ForeignKeysOnDelete, FoundRowid, InIndex,
-    IndexKey, IndexRecord, InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow,
-    OnError, OnIgnore, PlainRecord, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace,
-    RowImage, RowRecord, RowSource, RowidAliasValue, RowidOf, RowidOfCursor, RowidReport, SeekForm,
-    SeekRow, SkipUnlessMember, SkipUnlessRow, WriteRow,
+    ConvertKey, CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, Failed,
+    FireActions, FireTriggers, ForeignKeysOnDelete, FoundRowid, InIndex, IndexKey, IndexRecord,
+    InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow, OnError, OnIgnore,
+    PlainRecord, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace, RowImage, RowRecord,
+    RowSource, RowidAliasValue, RowidOf, RowidOfCursor, RowidReport, SeekForm, SeekRow,
+    SkipUnlessMember, SkipUnlessRow, WriteRow,
 };
-use crate::ops::{DeclareVal, Jump, NewVal, OpenCursor, Scope, Target, Val, Vals, Value};
+use crate::ops::{DeclareVal, Jump, NewVal, OpenCursor, Opens, Scope, Target, Val, Vals, Value};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::plan::ColumnMask;
@@ -1680,32 +1680,31 @@ fn emit_update_insns<'a>(
 
         // If the new rowid equals the old rowid, or no row has the new
         // rowid, there is no conflict.
-        let conflict = Scope::new(program).run(ProbeRowid {
+        let probe = ProbeRowid {
             cursor: table_cursor,
             rowid: target,
             own: Some(old_rowid),
-        });
+        };
 
         // Handle conflict resolution for rowid/primary key conflict.
         // Replace is excluded by the outer guard; only Ignore/Abort/Fail/Rollback reach here.
-        match effective_rowid_alias_conflict {
+        Scope::new(program).run(probe.over(|cx| match effective_rowid_alias_conflict {
             ResolveType::Ignore => {
                 // For IGNORE, skip this row's update but continue with other rows
-                Scope::new(program).run(Jump(skip_row));
+                cx.run(Jump(skip_row));
+                Ok(())
             }
             _ => {
                 // ABORT/FAIL/ROLLBACK behavior
                 emit_rowid_conflict_halt(
-                    program,
+                    cx.seam_program(),
                     &target_table,
                     rowid_alias_index,
                     target,
                     effective_rowid_alias_conflict,
-                )?;
+                )
             }
-        }
-
-        Scope::new(program).run(EndConflict(conflict));
+        }))?;
     }
 
     // After the PK check above, NotExists may have repositioned the cursor.
@@ -2011,67 +2010,67 @@ fn emit_update_insns<'a>(
             // conflict. The REPLACE delete below reads the rowid of the other
             // row from this register.
             let other_rowid = Scope::new(program).run(DeclareVal);
-            let conflict = Scope::new(program).run(ProbeUniqueIndex {
+            let probe = ProbeUniqueIndex {
                 cursor: *idx_cursor,
                 key: key.columns(),
                 only_if: Some(new_member),
                 found: FoundRowid::Into(other_rowid),
                 own: Some(old_rowid),
-            });
-            match idx_conflict {
-                ResolveType::Ignore => {
-                    // For IGNORE, skip this row's update but continue with other rows
-                    Scope::new(program).run(Jump(skip_row));
+            };
+            Scope::new(program).run(probe.over(|cx| -> Result<()> {
+                match idx_conflict {
+                    ResolveType::Ignore => {
+                        // For IGNORE, skip this row's update but continue with other rows
+                        cx.run(Jump(skip_row));
+                    }
+                    ResolveType::Replace => {
+                        let original_rowid = cx.run(NewVal(Value::Of(old_rowid)));
+
+                        // Seek to the conflicting row
+                        let other_row = SkipUnlessRow {
+                            cursor: table_cursor,
+                            rowid: other_rowid,
+                        };
+                        cx.run(other_row.over(|cx| {
+                            emit_replace_delete(
+                                cx.seam_program(),
+                                connection,
+                                table_references,
+                                &target_table,
+                                table_cursor,
+                                all_index_cursors,
+                                other_rowid,
+                                Some((first_new_column, new_rowid)),
+                                recheck_after_replace,
+                                update_namespace,
+                                t_ctx,
+                            )
+                        }))?;
+
+                        // Seek back to the original row we're updating. A foreign
+                        // key action run by the delete may have deleted it; then
+                        // skip it, like SQLite.
+                        cx.run(SeekRow {
+                            cursor: table_cursor,
+                            rowid: original_rowid,
+                            form: SeekForm::SeekRowid,
+                            if_missing: skip_row,
+                        });
+                    }
+                    _ => {
+                        // ABORT/FAIL/ROLLBACK behavior
+                        emit_unique_conflict_halt(
+                            cx.seam_program(),
+                            &t_ctx.resolver,
+                            &*target_table.table.require_btree()?,
+                            index,
+                            key,
+                            idx_conflict,
+                        )?;
+                    }
                 }
-                ResolveType::Replace => {
-                    let original_rowid = Scope::new(program).run(NewVal(Value::Of(old_rowid)));
-
-                    // Seek to the conflicting row
-                    let other_row = Scope::new(program).run(SkipUnlessRow {
-                        cursor: table_cursor,
-                        rowid: other_rowid,
-                    });
-
-                    emit_replace_delete(
-                        program,
-                        connection,
-                        table_references,
-                        &target_table,
-                        table_cursor,
-                        all_index_cursors,
-                        other_rowid,
-                        Some((first_new_column, new_rowid)),
-                        recheck_after_replace,
-                        update_namespace,
-                        t_ctx,
-                    )?;
-
-                    Scope::new(program).run(EndGuard(other_row));
-
-                    // Seek back to the original row we're updating. A foreign
-                    // key action run by the delete may have deleted it; then
-                    // skip it, like SQLite.
-                    Scope::new(program).run(SeekRow {
-                        cursor: table_cursor,
-                        rowid: original_rowid,
-                        form: SeekForm::SeekRowid,
-                        if_missing: skip_row,
-                    });
-                }
-                _ => {
-                    // ABORT/FAIL/ROLLBACK behavior
-                    emit_unique_conflict_halt(
-                        program,
-                        &t_ctx.resolver,
-                        &*target_table.table.require_btree()?,
-                        index,
-                        key,
-                        idx_conflict,
-                    )?;
-                }
-            }
-
-            Scope::new(program).run(EndConflict(conflict));
+                Ok(())
+            }))?;
         }
 
         idx_phase_ctxs.push(IndexUpdatePhaseCtx {
@@ -2119,19 +2118,20 @@ fn emit_update_insns<'a>(
             jump_if_null: true,
         });
         if let Some(target) = set_rowid {
-            let conflict = Scope::new(program).run(ProbeRowid {
+            let probe = ProbeRowid {
                 cursor: table_cursor,
                 rowid: target,
                 own: Some(old_rowid),
-            });
-            emit_rowid_conflict_halt(
-                program,
-                &target_table,
-                rowid_alias_index,
-                target,
-                ResolveType::Abort,
-            )?;
-            Scope::new(program).run(EndConflict(conflict));
+            };
+            Scope::new(program).run(probe.over(|cx| {
+                emit_rowid_conflict_halt(
+                    cx.seam_program(),
+                    &target_table,
+                    rowid_alias_index,
+                    target,
+                    ResolveType::Abort,
+                )
+            }))?;
             // NotExists moved the table cursor off the row under update.
             Scope::new(program).run(SeekRow {
                 cursor: table_cursor,
@@ -2145,22 +2145,23 @@ fn emit_update_insns<'a>(
             if !index.unique {
                 continue;
             }
-            let conflict = Scope::new(program).run(ProbeUniqueIndex {
+            let probe = ProbeUniqueIndex {
                 cursor: ctx.cursor,
                 key: ctx.key.columns(),
                 only_if: Some(ctx.new_member),
                 found: FoundRowid::New,
                 own: Some(old_rowid),
-            });
-            emit_unique_conflict_halt(
-                program,
-                &t_ctx.resolver,
-                &*target_table.table.require_btree()?,
-                index,
-                ctx.key,
-                ResolveType::Abort,
-            )?;
-            Scope::new(program).run(EndConflict(conflict));
+            };
+            Scope::new(program).run(probe.over(|cx| {
+                emit_unique_conflict_halt(
+                    cx.seam_program(),
+                    &t_ctx.resolver,
+                    &*target_table.table.require_btree()?,
+                    index,
+                    ctx.key,
+                    ResolveType::Abort,
+                )
+            }))?;
         }
         program.preassign_label_to_next_insn(recheck_done);
     }
@@ -2241,37 +2242,36 @@ fn emit_update_insns<'a>(
     // ---- Phase 2: Delete old index entries ----
     // All constraint checks passed. Now safe to mutate indexes.
     for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
-        let mut cx = Scope::new(program);
-        let guard = cx.run(SkipUnlessMember(ctx.old_member));
-        let old_key = cx.run(IndexKey {
-            index,
-            of: KeyOf::Cursor {
-                row: CursorRow {
-                    cursor: table_cursor,
-                    table_id: internal_id,
-                    tables: table_references,
+        Scope::new(program).run(SkipUnlessMember(ctx.old_member).over(|cx| -> Result<()> {
+            let old_key = cx.run(IndexKey {
+                index,
+                of: KeyOf::Cursor {
+                    row: CursorRow {
+                        cursor: table_cursor,
+                        table_id: internal_id,
+                        tables: table_references,
+                    },
+                    rowid: RowidOf::Cursor,
                 },
-                rowid: RowidOf::Cursor,
-            },
-            resolver: &t_ctx.resolver,
-        })?;
-        cx.run(DeleteIndexEntry {
-            cursor: ctx.cursor,
-            key: old_key,
-        });
-        cx.run(EndGuard(guard));
+                resolver: &t_ctx.resolver,
+            })?;
+            cx.run(DeleteIndexEntry {
+                cursor: ctx.cursor,
+                key: old_key,
+            });
+            Ok(())
+        }))?;
     }
 
     // ---- Phase 3: Insert new index entries ----
     for ctx in idx_phase_ctxs.iter() {
-        let mut cx = Scope::new(program);
-        let guard = cx.run(SkipUnlessMember(ctx.new_member));
-        cx.run(InsertIndexEntry {
-            cursor: ctx.cursor,
-            key: ctx.key,
-            record: ctx.record,
-        });
-        cx.run(EndGuard(guard));
+        Scope::new(program).run(SkipUnlessMember(ctx.new_member).over(|cx| {
+            cx.run(InsertIndexEntry {
+                cursor: ctx.cursor,
+                key: ctx.key,
+                record: ctx.record,
+            });
+        }));
     }
 
     match &target_table.table {
@@ -2629,25 +2629,26 @@ fn emit_rowid_replace<'a>(
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> crate::Result<()> {
-    let conflict = Scope::new(program).run(ProbeRowid {
+    let probe = ProbeRowid {
         cursor: target_table_cursor,
         rowid: new_rowid,
         own: Some(old_rowid),
-    });
-    emit_replace_delete(
-        program,
-        connection,
-        table_references,
-        target_table,
-        target_table_cursor,
-        all_index_cursors,
-        new_rowid,
-        Some(new_row),
-        recheck_after_replace,
-        update_namespace,
-        t_ctx,
-    )?;
-    Scope::new(program).run(EndConflict(conflict));
+    };
+    Scope::new(program).run(probe.over(|cx| {
+        emit_replace_delete(
+            cx.seam_program(),
+            connection,
+            table_references,
+            target_table,
+            target_table_cursor,
+            all_index_cursors,
+            new_rowid,
+            Some(new_row),
+            recheck_after_replace,
+            update_namespace,
+            t_ctx,
+        )
+    }))?;
     Scope::new(program).run(SeekRow {
         cursor: target_table_cursor,
         rowid: old_rowid,

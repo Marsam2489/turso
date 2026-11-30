@@ -8,7 +8,7 @@ use crate::ops::{
     temp_store::{
         ForwardRows, ForwardSortedRows, OnEmpty, OpenTempIndex, Rows, SortRows, TempIndex,
     },
-    Scope, Vals,
+    Opens, Scope, Vals,
 };
 use crate::schema::{Index, IndexColumn};
 use crate::sync::Arc;
@@ -450,26 +450,27 @@ fn emit_compound_select(
         }
     }
 
-    let first_term_end = Scope::new(program).run(SkipWhenLimitIsZero {
-        limit: limit_counter(limit_ctx),
-        null: NullLimit::Runs,
-    });
     let first_term = match left.first_mut() {
         Some((first_term, _)) => first_term,
         None => &mut *right_most,
     };
-    emit_compound_term(
-        program,
-        first_term,
-        EqpCompoundOp::LeftMost,
-        limit,
-        offset,
-        resolver,
-        limit_ctx,
-        offset_reg,
-        reg_result_cols_start,
-    )?;
-    Scope::new(program).run(EndSkip(first_term_end));
+    let first_term_end = SkipWhenLimitIsZero {
+        limit: limit_counter(limit_ctx),
+        null: NullLimit::Runs,
+    };
+    Scope::new(program).run(first_term_end.over(|cx| {
+        emit_compound_term(
+            cx.seam_program(),
+            first_term,
+            EqpCompoundOp::LeftMost,
+            limit,
+            offset,
+            resolver,
+            limit_ctx,
+            offset_reg,
+            reg_result_cols_start,
+        )
+    }))?;
 
     for (term_idx, arm) in (1..).zip(arms.into_iter().rev()) {
         let right = match left.get_mut(term_idx) {
@@ -478,22 +479,23 @@ fn emit_compound_select(
         };
         match arm.rows {
             CompoundArmRows::UnionAll => {
-                let next_select = Scope::new(program).run(SkipWhenLimitIsZero {
+                let next_select = SkipWhenLimitIsZero {
                     limit: limit_counter(arm.limit_ctx),
                     null: NullLimit::Skips,
-                });
-                emit_compound_term(
-                    program,
-                    right,
-                    arm.op,
-                    limit,
-                    offset,
-                    resolver,
-                    arm.limit_ctx,
-                    arm.offset_reg,
-                    reg_result_cols_start,
-                )?;
-                Scope::new(program).run(EndSkip(next_select));
+                };
+                Scope::new(program).run(next_select.over(|cx| {
+                    emit_compound_term(
+                        cx.seam_program(),
+                        right,
+                        arm.op,
+                        limit,
+                        offset,
+                        resolver,
+                        arm.limit_ctx,
+                        arm.offset_reg,
+                        reg_result_cols_start,
+                    )
+                }))?;
             }
             CompoundArmRows::Dedupe { index, destination } => {
                 emit_compound_term(

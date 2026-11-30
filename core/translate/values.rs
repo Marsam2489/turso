@@ -1,7 +1,7 @@
 use crate::ops::{
-    coroutine::{BeginCoroutine, BeginRows, Co, EndCoroutine, EndRows, KeepRow, YieldRow},
+    coroutine::{BeginRows, Co, Coroutine, KeepRow, YieldRow},
     state::{Counter, SkipOffsetRow},
-    Scope, Target, Vals,
+    Opens, Scope, Target, Vals,
 };
 use crate::translate::emitter::TranslateCtx;
 use crate::translate::expr::{translate_expr_no_constant_opt, NoConstantOptReason};
@@ -89,29 +89,31 @@ fn emit_toplevel_values(
     plan: &SelectPlan,
     t_ctx: &mut TranslateCtx,
 ) -> Result<usize> {
-    let definition = Scope::new(program).run(BeginCoroutine);
-    let start_reg = emit_values_in_subquery(program, plan, t_ctx, definition.co())?;
-    let producer = Scope::new(program).run(EndCoroutine(definition));
+    let (start_reg, producer) = Scope::new(program).run(Coroutine::new(|cx, definition| {
+        emit_values_in_subquery(cx.seam_program(), plan, t_ctx, definition.co())
+    }));
+    let start_reg = start_reg?;
 
     // The code that sends a row on jumps to this label when the LIMIT is
     // reached.
     let end_label = program.allocate_label();
-    let rows = Scope::new(program).run(BeginRows {
+    let rows = BeginRows {
         from: producer,
         end: Target::seam_from_label(end_label),
-    });
-    skip_offset_row(program, t_ctx, rows.next_row());
-    let row_len = plan.values[0].len();
-    // The caller reads the result of the query in these registers.
-    let copy_start_reg = program.alloc_registers(row_len);
-    Scope::new(program).run(KeepRow {
-        from: Vals::seam_from_registers(start_reg, row_len),
-        into: Vals::seam_from_registers(copy_start_reg, row_len),
-    });
-
-    emit_values_to_destination(program, plan, t_ctx, copy_start_reg, row_len, end_label)?;
-
-    Scope::new(program).run(EndRows(rows));
+    };
+    let copy_start_reg = Scope::new(program).run(rows.with(|cx, rows| -> Result<usize> {
+        let program = cx.seam_program();
+        skip_offset_row(program, t_ctx, rows.next_row());
+        let row_len = plan.values[0].len();
+        // The caller reads the result of the query in these registers.
+        let copy_start_reg = program.alloc_registers(row_len);
+        Scope::new(program).run(KeepRow {
+            from: Vals::seam_from_registers(start_reg, row_len),
+            into: Vals::seam_from_registers(copy_start_reg, row_len),
+        });
+        emit_values_to_destination(program, plan, t_ctx, copy_start_reg, row_len, end_label)?;
+        Ok(copy_start_reg)
+    }))?;
     program.preassign_label_to_next_insn(end_label);
 
     Ok(copy_start_reg)
