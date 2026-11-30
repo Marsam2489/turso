@@ -6,8 +6,9 @@ use crate::ast::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::coroutine::{Coroutine, Producer, RowOfQuery};
 use crate::ops::env::{After, WithBindings};
+use crate::ops::eval::{Is, JumpIf};
 use crate::ops::new_row::{
-    CheckGivenRowid, GenerateAutoincrementRowid, GenerateRowid, ReadSourceValue,
+    CheckGivenRowid, GenerateAutoincrementRowid, GenerateRowid, KeepLargest, ReadSourceValue,
     ReplaceNullWithDefault, SourceRow, UserFacingValue,
 };
 use crate::ops::row_loop::{Loop, Rows, Steps};
@@ -20,14 +21,17 @@ use crate::ops::row_write::{
     RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow, SameRowCollation, SeekForm,
     SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
 };
+use crate::ops::sequence_rows::{
+    CloseSequenceTable, OpenSequenceTable, ReadSequenceRow, SetSequenceRow,
+};
 use crate::ops::state::LeaveWhenNull;
 use crate::ops::temp_store::{CloseTempTable, CopyRowIn, OpenTempTable, TempTable};
 use crate::ops::{
-    Block, Jump, NewTarget, OpenCursor, Opens, PlaceTarget, Scope, Store, Target, Val, Vals, Value,
+    Block, CopyVal, DeclareVal, Jump, NewTarget, NewVal, OpenCursor, Opens, PlaceTarget, Scope,
+    Store, Target, Val, Vals, Value,
 };
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
-use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
 use crate::translate::emitter::RegisterColumn;
@@ -690,10 +694,10 @@ pub fn translate_insert(
                             &seq,
                             insertion.key_register(),
                         )?;
-                    } else if let Some(AutoincMeta { r_max_rowid, .. }) = ctx.autoincrement_meta {
-                        program.emit_insn(Insn::MemMax {
-                            dest_reg: r_max_rowid,
-                            src_reg: insertion.key_register(),
+                    } else if let Some(meta) = ctx.autoincrement_meta {
+                        Scope::new(program).run(KeepLargest {
+                            largest: meta.max_rowid,
+                            value: insertion.rowid(),
                         });
                     }
                 }
@@ -703,7 +707,12 @@ pub fn translate_insert(
                     .autoincrement_meta
                     .filter(|meta| meta.trigger_inserts_into_table)
                 {
-                    emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
+                    emit_write_sqlite_sequence(
+                        &mut Scope::new(program),
+                        resolver,
+                        ctx.namespace.database_id,
+                        meta,
+                    )?;
                 }
 
                 // We need to emit NOT NULL constraints (and their actions) a first time for stored columns,
@@ -1331,10 +1340,13 @@ fn emit_epilogue(
     ctx: &InsertEmitCtx,
 ) -> Result<()> {
     if let Some(meta) = ctx.autoincrement_meta {
-        emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
-        program.emit_insn(Insn::Close {
-            cursor_id: meta.seq_cursor_id,
-        });
+        emit_write_sqlite_sequence(
+            &mut Scope::new(program),
+            resolver,
+            ctx.namespace.database_id,
+            meta,
+        )?;
+        Scope::new(program).run(CloseSequenceTable(meta.seq_cursor));
     }
     emit_cdc_autocommit_commit(
         program,
@@ -1402,39 +1414,44 @@ fn any_trigger_inserts_into(
         }))
 }
 
+/// Writes the largest rowid that the statement used to the row of the table in
+/// sqlite_sequence, unless the row holds a value that is as large.
 fn emit_write_sqlite_sequence(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     resolver: &Resolver,
     database_id: usize,
     meta: AutoincMeta,
 ) -> Result<()> {
     if meta.trigger_inserts_into_table {
-        reload_autoincrement_state(program, meta);
+        reload_autoincrement_state(cx, meta);
     }
-    let write_label = program.allocate_label();
-    let done_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg: meta.r_seq_rowid,
-        target_pc: write_label,
-    });
-    program.emit_insn(Insn::Le {
-        lhs: meta.r_max_rowid,
-        rhs: meta.r_seq,
-        target_pc: done_label,
-        flags: Default::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.preassign_label_to_next_insn(write_label);
-    emit_update_sqlite_sequence(
-        program,
-        resolver,
-        database_id,
-        meta.seq_cursor_id,
-        meta.r_seq_rowid,
-        meta.table_name_reg,
-        meta.r_max_rowid,
-    )?;
-    program.preassign_label_to_next_insn(done_label);
+    let seq_table = get_valid_sqlite_sequence_table(resolver, database_id)?;
+    let affinities = seq_table
+        .columns()
+        .iter()
+        .map(|col| col.affinity().aff_mask())
+        .collect::<String>();
+    cx.run(Block::new(|cx, done| {
+        cx.run(Block::new(|cx, write| {
+            cx.run(LeaveWhenNull {
+                value: meta.seq_rowid,
+                to: write,
+            });
+            cx.run(JumpIf {
+                lhs: meta.max_rowid,
+                is: Is::LessOrEqual,
+                rhs: meta.seq,
+                to: done,
+            });
+        }));
+        cx.run(SetSequenceRow {
+            cursor: meta.seq_cursor,
+            rowid: meta.seq_rowid,
+            name: meta.table_name,
+            value: meta.max_rowid,
+            affinities,
+        });
+    }));
     Ok(())
 }
 
@@ -1569,13 +1586,13 @@ fn emit_rowid_generation(
         )?;
     } else if let Some(meta) = ctx.autoincrement_meta {
         if meta.trigger_inserts_into_table {
-            reload_autoincrement_state(cx.seam_program(), meta);
+            reload_autoincrement_state(cx, meta);
         }
         cx.run(GenerateAutoincrementRowid {
             cursor: ctx.table_cursor(),
             rowid: insertion.rowid(),
-            sequence: Val::seam_from_register(meta.r_seq),
-            largest: Val::seam_from_register(meta.r_max_rowid),
+            sequence: meta.seq,
+            largest: meta.max_rowid,
         });
     } else {
         cx.run(GenerateRowid {
@@ -1694,11 +1711,11 @@ fn init_autoincrement(
     let meta = ctx
         .autoincrement_meta
         .expect("AUTOINCREMENT metadata should be initialized");
-    reload_autoincrement_state(program, meta);
-    program.emit_insn(Insn::Copy {
-        src_reg: meta.r_seq,
-        dst_reg: meta.r_max_rowid,
-        extra_amount: 0,
+    let mut cx = Scope::new(program);
+    reload_autoincrement_state(&mut cx, meta);
+    cx.run(CopyVal {
+        from: meta.seq,
+        into: meta.max_rowid,
     });
     Ok(())
 }
@@ -1709,57 +1726,40 @@ fn open_autoincrement_state(
     resolver: &Resolver,
 ) -> Result<()> {
     let seq_table = get_valid_sqlite_sequence_table(resolver, ctx.namespace.database_id)?;
-    let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_table.clone()));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: seq_cursor_id,
-        root_page: seq_table.root_page.into(),
+    let mut cx = Scope::new(program);
+    let seq_cursor = cx.run(OpenSequenceTable {
+        table: seq_table,
         db: ctx.namespace.database_id,
     });
-
-    let table_name_reg =
-        program.emit_string8_new_reg(resolver.mangle_name(ctx.namespace, &ctx.table.name));
-    let r_seq = program.alloc_register();
-    let r_seq_rowid = program.alloc_register();
-
+    let table_name = cx.run(NewVal(Value::Text(
+        resolver.mangle_name(ctx.namespace, &ctx.table.name),
+    )));
+    let max_rowid = cx.run(DeclareVal);
+    let seq = cx.run(NewVal(Value::Int(0)));
+    let seq_rowid = cx.run(NewVal(Value::Null));
     ctx.autoincrement_meta = Some(AutoincMeta {
-        seq_cursor_id,
-        r_seq,
-        r_seq_rowid,
-        table_name_reg,
-        r_max_rowid: program.alloc_register(),
+        seq_cursor,
+        seq,
+        seq_rowid,
+        table_name,
+        max_rowid,
         trigger_inserts_into_table: any_trigger_inserts_into(
             resolver,
             ctx.namespace,
             &ctx.table.name,
         ),
     });
-
-    program.emit_insn(Insn::Integer {
-        dest: r_seq,
-        value: 0,
-    });
-    program.emit_insn(Insn::Null {
-        dest: r_seq_rowid,
-        dest_end: None,
-    });
     Ok(())
 }
 
-fn reload_autoincrement_state(program: &mut ProgramBuilder, meta: AutoincMeta) {
-    let AutoincMeta {
-        seq_cursor_id,
-        r_seq,
-        r_seq_rowid,
-        table_name_reg,
-        ..
-    } = meta;
-    crate::translate::sequence::emit_sqlite_sequence_row_read(
-        program,
-        seq_cursor_id,
-        table_name_reg,
-        r_seq,
-        r_seq_rowid,
-    );
+/// Reads the row of the table in sqlite_sequence again.
+fn reload_autoincrement_state(cx: &mut Scope, meta: AutoincMeta) {
+    cx.run(ReadSequenceRow {
+        cursor: meta.seq_cursor,
+        name: meta.table_name,
+        value: meta.seq,
+        rowid: meta.seq_rowid,
+    });
 }
 
 fn emit_notnulls(
@@ -2379,11 +2379,16 @@ fn init_source_emission<'a>(
 
 #[derive(Clone, Copy)]
 pub struct AutoincMeta {
-    seq_cursor_id: usize,
-    r_seq: usize,
-    r_seq_rowid: usize,
-    table_name_reg: usize,
-    r_max_rowid: usize,
+    /// The cursor on sqlite_sequence.
+    seq_cursor: OpenCursor,
+    /// The `seq` of the row of the table in sqlite_sequence, or 0.
+    seq: Val,
+    /// The rowid of that row, or NULL.
+    seq_rowid: Val,
+    /// The name of the table, as sqlite_sequence stores it.
+    table_name: Val,
+    /// The largest rowid that the statement used.
+    max_rowid: Val,
     /// A trigger inserts into this table. Such an INSERT runs as its own
     /// program and moves sqlite_sequence on disk, so this statement has to
     /// read sqlite_sequence again before using it.
@@ -3859,80 +3864,6 @@ fn build_constraints_to_check(
         constraints_to_check,
         upsert_catch_all_position,
     }
-}
-
-fn emit_update_sqlite_sequence(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
-    seq_cursor_id: usize,
-    r_seq_rowid: usize,
-    table_name_reg: usize,
-    new_key_reg: usize,
-) -> Result<()> {
-    let record_reg = program.alloc_register();
-    let record_start_reg = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: table_name_reg,
-        dst_reg: record_start_reg,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: new_key_reg,
-        dst_reg: record_start_reg + 1,
-        extra_amount: 0,
-    });
-
-    let seq_table = get_valid_sqlite_sequence_table(resolver, database_id)?;
-    let affinity_str = seq_table
-        .columns()
-        .iter()
-        .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start_reg),
-        count: to_u32(2),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: Some(affinity_str),
-    });
-
-    let update_existing_label = program.allocate_label();
-    let end_update_label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg: r_seq_rowid,
-        target_pc: update_existing_label,
-    });
-
-    program.emit_insn(Insn::NewRowid {
-        cursor: seq_cursor_id,
-        rowid_reg: r_seq_rowid,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: r_seq_rowid,
-        record_reg,
-        flag: autoincrement_bookkeeping_insert_flags(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: end_update_label,
-    });
-
-    program.preassign_label_to_next_insn(update_existing_label);
-    // A trigger may have moved the cursor or removed the row since it was found.
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: r_seq_rowid,
-        record_reg,
-        flag: autoincrement_bookkeeping_insert_flags().require_seek(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-    });
-
-    program.preassign_label_to_next_insn(end_update_label);
-
-    Ok(())
 }
 
 /// Flags for the engine's own AUTOINCREMENT write to sqlite_sequence. Like

@@ -232,6 +232,26 @@ impl Operation for UserFacingValue<'_, '_, '_> {
     }
 }
 
+/// Makes `largest` the larger of `largest` and `value`.
+///
+/// Sites: an INSERT into an AUTOINCREMENT table that gives the rowid, which
+/// keeps the largest rowid that the statement used (`insert.rs`).
+pub struct KeepLargest {
+    pub largest: Val,
+    pub value: Val,
+}
+
+impl Operation for KeepLargest {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::MemMax {
+            dest_reg: self.largest.reg,
+            src_reg: self.value.reg,
+        });
+    }
+}
+
 /// Replaces a NULL in `value` with `default`, the DEFAULT of its column, as
 /// the REPLACE algorithm of a NOT NULL constraint does. A value that is not
 /// NULL stays.

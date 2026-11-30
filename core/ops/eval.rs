@@ -156,7 +156,8 @@ pub enum Is {
 ///
 /// Sites: the tests of a window on its frame offsets, on the rowids of its
 /// buffer cursors and on the rowids of the frame of an EXCLUDE clause
-/// (`window.rs`).
+/// (`window.rs`); the test "sqlite_sequence holds the largest rowid
+/// already" of an INSERT into an AUTOINCREMENT table (`insert.rs`).
 pub struct JumpIf {
     pub lhs: Val,
     pub is: Is,

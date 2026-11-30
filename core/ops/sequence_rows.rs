@@ -6,14 +6,18 @@
 //! The backing table of a sequence gets a new row for each new value, and
 //! [`KeepOnlyRow`] deletes the rows of before.
 //!
+//! An INSERT into an AUTOINCREMENT table keeps `sqlite_sequence` open from
+//! its start to its end ([`OpenSequenceTable`], [`CloseSequenceTable`]),
+//! reads the row of the table once ([`ReadSequenceRow`]) and writes it at
+//! the end ([`SetSequenceRow`]).
+//!
 //! These writes are bookkeeping of the engine: `changes()` does not count
 //! them. The operations are apart from `plain_rows.rs`, whose deletes and
 //! inserts count as changes of the statement.
 //!
-//! The registers and cursors of the callers come in through seams, in the
-//! wrappers of `core/translate/sequence.rs`: the callers are the retry
-//! loops of a sequence and the AUTOINCREMENT code of INSERT, which are
-//! hand-written code.
+//! The registers and cursors of the retry loops of a sequence come in
+//! through seams, in the wrappers of `core/translate/sequence.rs`, because
+//! those loops are hand-written code.
 
 use super::{
     val::{OpenCursor, Val},
@@ -21,7 +25,7 @@ use super::{
 };
 use crate::{
     schema::{BTreeTable, SQLITE_SEQUENCE_TABLE_NAME},
-    translate::collate::CollationSeq,
+    translate::{collate::CollationSeq, insert::autoincrement_bookkeeping_insert_flags},
     vdbe::{
         builder::{CursorType, ProgramBuilder},
         insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral},
@@ -257,5 +261,122 @@ impl Operation for WriteSequenceRow<'_> {
             table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
         });
         program.emit_insn(Insn::Close { cursor_id: cursor });
+    }
+}
+
+/// Opens `table`, the `sqlite_sequence` table of database `db`, for
+/// writing, and gives the cursor.
+///
+/// Sites: the AUTOINCREMENT rows of INSERT, which keep the cursor from the
+/// start of the statement to its end (`insert.rs`).
+pub struct OpenSequenceTable {
+    pub table: Arc<BTreeTable>,
+    pub db: usize,
+}
+
+impl Operation for OpenSequenceTable {
+    type Output = OpenCursor;
+
+    fn lower(self, program: &mut ProgramBuilder) -> OpenCursor {
+        let root = self.table.root_page;
+        let cursor = program.alloc_cursor_id(CursorType::BTreeTable(self.table));
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id: cursor,
+            root_page: RegisterOrLiteral::Literal(root),
+            db: self.db,
+        });
+        OpenCursor { cursor }
+    }
+}
+
+/// Closes the cursor of [`OpenSequenceTable`]. Sites: the end of an INSERT
+/// into an AUTOINCREMENT table (`insert.rs`).
+pub struct CloseSequenceTable(pub OpenCursor);
+
+impl Operation for CloseSequenceTable {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Close {
+            cursor_id: self.0.cursor,
+        });
+    }
+}
+
+/// Makes `value` the `seq` of the row with the name `name` in
+/// `sqlite_sequence`, through `cursor`. When `rowid` holds the rowid of that
+/// row, the row is written again. When `rowid` is NULL, a row is added and
+/// `rowid` gets its rowid.
+///
+/// `affinities` is the affinity string of the record. The write counts
+/// neither for `changes()` nor for `last_insert_rowid()`.
+///
+/// This is not [`WriteSequenceRow`]: it writes one row whose rowid
+/// [`ReadSequenceRow`] found, through a cursor that the site keeps open.
+/// Sites: INSERT into an AUTOINCREMENT table (`insert.rs`).
+pub struct SetSequenceRow {
+    pub cursor: OpenCursor,
+    pub rowid: Val,
+    pub name: Val,
+    pub value: Val,
+    pub affinities: String,
+}
+
+impl Operation for SetSequenceRow {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let cursor = self.cursor.cursor;
+        let rowid = self.rowid.reg;
+        let record = program.alloc_register();
+        let columns = program.alloc_registers(2);
+        program.emit_insn(Insn::Copy {
+            src_reg: self.name.reg,
+            dst_reg: columns,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: self.value.reg,
+            dst_reg: columns + 1,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(columns),
+            count: to_u32(2),
+            dest_reg: to_u32(record),
+            index_name: None,
+            affinity_str: Some(self.affinities),
+        });
+
+        let update_existing = program.allocate_label();
+        let end = program.allocate_label();
+        program.emit_insn(Insn::NotNull {
+            reg: rowid,
+            target_pc: update_existing,
+        });
+        program.emit_insn(Insn::NewRowid {
+            cursor,
+            rowid_reg: rowid,
+            prev_largest_reg: 0,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor,
+            key_reg: rowid,
+            record_reg: record,
+            flag: autoincrement_bookkeeping_insert_flags(),
+            table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        });
+        program.emit_insn(Insn::Goto { target_pc: end });
+
+        program.preassign_label_to_next_insn(update_existing);
+        // A trigger may have moved the cursor or removed the row since it was found.
+        program.emit_insn(Insn::Insert {
+            cursor,
+            key_reg: rowid,
+            record_reg: record,
+            flag: autoincrement_bookkeeping_insert_flags().require_seek(),
+            table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        });
+        program.preassign_label_to_next_insn(end);
     }
 }

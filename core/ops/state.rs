@@ -220,7 +220,8 @@ impl Operation for SkipWhenNull {
 /// Jumps to `to` when the value is NULL.
 ///
 /// Sites: a NOT NULL column whose conflict mode is IGNORE, which skips the
-/// row (`insert.rs`).
+/// row, and the test "sqlite_sequence has no row for the table" of an
+/// INSERT into an AUTOINCREMENT table (`insert.rs`).
 pub struct LeaveWhenNull {
     pub value: Val,
     pub to: Target,
