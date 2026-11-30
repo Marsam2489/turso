@@ -1183,6 +1183,11 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// their MvStore head can be stale. Writes of other transactions do not change it,
     /// because this transaction does not see them.
     writes: Arc<AtomicU64>,
+    /// Incremented after each `ROLLBACK TO` (or rollback of a failed statement) that
+    /// undoes versions of this transaction. The undo of a delete or an update can make a
+    /// B-tree row visible again to this transaction. Cursors compare it to find out
+    /// whether a B-tree row that they skipped as hidden can be visible now.
+    rollbacks: Arc<AtomicU64>,
 }
 
 impl<A: RowVersionAllocator> Transaction<A> {
@@ -1210,6 +1215,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             writes: Arc::new(AtomicU64::new(0)),
+            rollbacks: Arc::new(AtomicU64::new(0)),
             created_table_ids: Mutex::new(Vec::new()),
         }
     }
@@ -7650,6 +7656,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
         if undoes_table_versions || undoes_index_versions {
             tx.value().note_write();
+            tx.value().rollbacks.fetch_add(1, Ordering::SeqCst);
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
@@ -8871,6 +8878,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.txs
             .get(&tx_id)
             .map(|tx| tx.value().writes.clone())
+            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
+    }
+
+    /// The rollback counter of transaction `tx_id`. See [`Transaction::rollbacks`].
+    pub(crate) fn tx_rollbacks(&self, tx_id: TxID) -> Result<Arc<AtomicU64>> {
+        self.txs
+            .get(&tx_id)
+            .map(|tx| tx.value().rollbacks.clone())
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 
