@@ -5,6 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
+    ops::Val,
     schema::{load::LoadStep, BTreeTable, Index, Schema},
     translate::{
         emitter::Resolver,
@@ -240,7 +241,7 @@ pub struct AutomaticIndex {
 }
 
 /// A new index. The statement has already emitted the creation of its
-/// storage. `root_reg` has the root page of its B-tree, or 0 for an index
+/// storage. `root` is the root page of its B-tree, or 0 for an index
 /// method that stores the index elsewhere.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateIndex<'a> {
@@ -250,7 +251,7 @@ pub struct CreateIndex<'a> {
     pub table: &'a str,
     pub written_table: &'a ast::Name,
     pub statement: &'a ast::Stmt,
-    pub root_reg: usize,
+    pub root: Val,
 }
 
 /// An index that the statement drops.

@@ -21,6 +21,9 @@ use std::sync::Arc;
 use crate::ast;
 use crate::bail_parse_error;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
+use crate::ops::schema_change::{CookieFlag, SetSchemaCookie};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::Scope;
 use crate::schema::{
     BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
     SQLITE_SEQUENCE_TABLE_NAME,
@@ -38,7 +41,7 @@ use crate::translate::trigger_exec::rewrite_select_expressions;
 use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
-    to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
+    to_u32, AddSequenceData, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral,
 };
 use crate::Connection;
 use crate::Result;
@@ -1119,7 +1122,7 @@ pub fn translate_create_sequence(
     )?;
 
     // Add the fully-configured Sequence to the in-memory schema
-    program.emit_insn(Insn::AddSequence {
+    Scope::new(program).run(ChangeSchemaInMemory::AddSequence {
         data: Box::new(AddSequenceData {
             db: database_id,
             namespace: namespace.id,
@@ -1133,11 +1136,10 @@ pub fn translate_create_sequence(
     });
 
     // Bump schema version so other connections detect the change
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_cookie as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())
@@ -1210,7 +1212,7 @@ fn emit_destroy_sequence(
     });
 
     // Remove from the in-memory schema (sequences + tables maps)
-    program.emit_insn(Insn::DropSequence {
+    Scope::new(program).run(ChangeSchemaInMemory::DropSequence {
         db: namespace.database_id,
         namespace: namespace.id,
         seq_name: seq_name.to_string(),
@@ -1267,11 +1269,10 @@ pub fn translate_drop_sequence(
     }
 
     // Bump schema version so other connections detect the change
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_cookie as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())

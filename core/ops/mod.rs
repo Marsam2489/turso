@@ -10,11 +10,15 @@
 //! `SPEC.md` in this folder is the plan for the layer and says what is
 //! implemented.
 
+pub mod eval;
+pub mod index_build;
 pub mod plain_rows;
 mod row;
 pub mod row_write;
 pub mod rowid_watermark;
 pub mod schema_change;
+pub mod schema_memory;
+pub mod statement;
 pub mod table_rows;
 mod val;
 

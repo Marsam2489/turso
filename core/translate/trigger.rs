@@ -2,12 +2,14 @@ use crate::ast::{self, QualifiedName};
 use crate::dialect::{CatalogCmd, CmdContext, CreateTrigger, DropTrigger};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::NamespaceRef;
+use crate::ops::schema_change::{CookieFlag, ReloadSchemaRows, SetSchemaCookie};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::Scope;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::ProgramBuilder;
 use crate::translate::ProgramBuilderOpts;
 use crate::util::{escape_sql_string_literal, normalize_ident};
-use crate::vdbe::insn::{Cookie, Insn};
 use crate::{bail_parse_error, Connection, Result};
 
 /// Reconstruct SQL string from CREATE TRIGGER AST
@@ -266,21 +268,20 @@ pub fn translate_create_trigger(
 
     // Update schema version
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: (schema_version + 1) as i32,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     // Parse schema to load the new trigger
     let escaped_trigger_name = escape_sql_string_literal(&mangled_trigger_name);
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(format!(
+        filter: Some(format!(
             "name = '{escaped_trigger_name}' AND type = 'trigger'"
         )),
-        trigger_target_database_id: (temporary && tbl_name.namespace.is_none())
+        trigger_target_db: (temporary && tbl_name.namespace.is_none())
             .then_some(target_table_database_id),
     });
 
@@ -584,14 +585,13 @@ pub fn translate_drop_trigger(
 
     // Update schema version
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: (schema_version + 1) as i32,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
-    program.emit_insn(Insn::DropTrigger {
+    Scope::new(program).run(ChangeSchemaInMemory::DropTrigger {
         db: database_id,
         namespace: namespace.id,
         trigger_name: normalized_trigger_name,

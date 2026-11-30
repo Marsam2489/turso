@@ -187,7 +187,7 @@ fn emit_create_index_row(
             entry_type: SchemaEntryType::Index,
             name: &stored_name,
             tbl_name: &resolver.mangle_name(namespace, index.table),
-            root_page: root_page_in(index.root_reg),
+            root_page: Value::Of(index.root),
             sql: Some(sql),
         },
     )

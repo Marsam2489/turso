@@ -15,6 +15,7 @@ use super::integrity_check::{
 };
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
+use crate::ops::statement::{HeaderField, NoEffect, SetCaptureMode, SetHeaderField};
 use crate::ops::{EmitRow, RowBuffer, Scope, Value as RowValue};
 use crate::pragma::pragma_for;
 use crate::schema::{BTreeTable, Index, IndexColumn, Schema, Table, EXPR_INDEX_SENTINEL};
@@ -29,7 +30,7 @@ use crate::util::{
     PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
-use crate::vdbe::insn::{Cookie, Insn};
+use crate::vdbe::insn::Cookie;
 use crate::{
     bail_parse_error, CaptureDataChangesInfo, LimboError, Numeric, Result, Value,
     CDC_VERSION_CURRENT,
@@ -344,11 +345,10 @@ fn update_pragma(
                 bail_parse_error!("expected integer, got {:?}", data);
             };
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetHeaderField {
                 db: database_id,
-                cookie: Cookie::ApplicationId,
+                field: HeaderField::ApplicationId,
                 value: app_id_value,
-                p5: 1,
             });
             Ok(TransactionMode::Write)
         }
@@ -500,18 +500,17 @@ fn update_pragma(
                 bail_parse_error!("expected integer, got {:?}", data);
             };
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetHeaderField {
                 db: database_id,
-                cookie: Cookie::UserVersion,
+                field: HeaderField::UserVersion,
                 value: version_value,
-                p5: 1,
             });
             Ok(TransactionMode::Write)
         }
         PragmaName::SchemaVersion => {
             // SQLite allowing this to be set is an incredibly stupid idea in my view.
             // In "defensive mode", this is a silent nop. So let's emulate that always.
-            program.emit_insn(Insn::Noop {});
+            Scope::new(program).run(NoEffect);
             Ok(TransactionMode::None)
         }
         PragmaName::TableInfo => {
@@ -606,10 +605,10 @@ fn update_pragma(
                 .as_ref()
                 .map(|i| i.table.to_string())
                 .unwrap_or_default();
-            program.emit_insn(Insn::InitCdcVersion {
-                cdc_table_name,
+            Scope::new(program).run(SetCaptureMode {
+                table_name: cdc_table_name,
                 version: CDC_VERSION_CURRENT,
-                cdc_mode: value,
+                mode: value,
             });
             Ok(TransactionMode::Write)
         }

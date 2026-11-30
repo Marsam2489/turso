@@ -9,6 +9,7 @@ use crate::ops::plain_rows::{DeleteRows, Filler, Reads, RowidRead, Stop, Test};
 use crate::ops::schema_change::{
     CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
 };
+use crate::ops::schema_memory::ChangeSchemaInMemory;
 use crate::ops::{NewVal, Scope, Val, Value};
 use crate::schema::alter_table::qualify_select_table_refs;
 use crate::schema::view::{extract_view_columns, referenced_tables};
@@ -653,7 +654,7 @@ pub fn translate_drop_view(
     }
 
     // Remove the view from the in-memory schema
-    program.emit_insn(Insn::DropView {
+    Scope::new(program).run(ChangeSchemaInMemory::DropView {
         db: database_id,
         namespace: namespace.id,
         view_name: normalized_view_name,

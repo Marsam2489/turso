@@ -6,6 +6,10 @@ use crate::ast;
 use crate::{
     bail_parse_error,
     function::{Func, FuncCtx, ScalarFunc},
+    ops::{
+        schema_change::{CookieFlag, ReloadSchemaRows, SetSchemaCookie},
+        Scope,
+    },
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
     translate::{
@@ -17,7 +21,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, ProgramBuilder},
-        insn::{to_u32, CmpInsFlags, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, CmpInsFlags, Insn, RegisterOrLiteral},
     },
     Result,
 };
@@ -241,19 +245,18 @@ pub fn translate_analyze(
 
         let parse_schema_where_clause =
             "tbl_name = 'sqlite_stat1' AND type != 'trigger'".to_string();
-        program.emit_insn(Insn::ParseSchema {
+        Scope::new(program).run(ReloadSchemaRows {
             db: database_id,
-            where_clause: Some(parse_schema_where_clause),
-            trigger_target_database_id: None,
+            filter: Some(parse_schema_where_clause),
+            trigger_target_db: None,
         });
 
         // Bump schema cookie so subsequent statements reparse schema.
         let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-        program.emit_insn(Insn::SetCookie {
+        Scope::new(program).run(SetSchemaCookie {
             db: database_id,
-            cookie: Cookie::SchemaVersion,
             value: schema_version as i32 + 1,
-            p5: 0,
+            flag: CookieFlag::None,
         });
     };
 

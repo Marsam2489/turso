@@ -27,6 +27,7 @@ use crate::ops::plain_rows::{
 use crate::ops::schema_change::{
     CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
 };
+use crate::ops::schema_memory::ChangeSchemaInMemory;
 use crate::ops::{NewConstant, Scope, Value as RowValue};
 
 use crate::schema::{
@@ -1717,7 +1718,7 @@ pub fn translate_create_schema(
             name: &normalized_name,
         }),
     )?;
-    program.emit_insn(Insn::AddNamespace {
+    Scope::new(program).run(ChangeSchemaInMemory::AddNamespace {
         db: MAIN_DB_ID,
         namespace: id,
         name: normalized_name,
@@ -1759,7 +1760,7 @@ pub fn translate_drop_schema(
         }),
     )?;
 
-    program.emit_insn(Insn::DropNamespace {
+    Scope::new(program).run(ChangeSchemaInMemory::DropNamespace {
         db: MAIN_DB_ID,
         namespace: id,
     });
@@ -2482,11 +2483,9 @@ pub fn translate_drop_table(
     }
 
     // Drop the in-memory structures for the table
-    program.emit_insn(Insn::DropTable {
+    Scope::new(program).run(ChangeSchemaInMemory::DropTable {
         db: database_id,
         namespace: namespace.id,
-        _p2: 0,
-        _p3: 0,
         table_name: name.to_string(),
     });
 
@@ -2713,7 +2712,7 @@ fn persist_type_definition(
     )?;
 
     // Add the type to the in-memory registry
-    program.emit_insn(Insn::AddType {
+    Scope::new(program).run(ChangeSchemaInMemory::AddType {
         db: MAIN_DB_ID,
         sql,
     });
@@ -3148,7 +3147,7 @@ pub fn translate_drop_type(
     )?;
 
     // Remove from in-memory schema
-    program.emit_insn(Insn::DropType {
+    Scope::new(program).run(ChangeSchemaInMemory::DropType {
         db: MAIN_DB_ID,
         type_name: normalized_name,
     });

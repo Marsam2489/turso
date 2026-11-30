@@ -5,7 +5,9 @@ use crate::dialect::{
     RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::index_build::{BuildIndex, Target};
 use crate::ops::schema_change::{CookieFlag, SetSchemaCookie};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
 use crate::ops::Scope;
 use crate::schema::RelationKind;
 use crate::sync::Arc;
@@ -14,7 +16,6 @@ use crate::types::StrictType;
 use crate::{turso_assert_eq, turso_assert_ne, SymbolTable};
 
 use super::{
-    index::emit_refill_index,
     planner::ROWID_STRS,
     schema::{
         self, check_column_type, validate_check_expr, validate_default_expr,
@@ -1049,7 +1050,7 @@ pub fn translate_alter_table(
                 flag: CookieFlag::None,
             });
 
-            program.emit_insn(Insn::DropColumn {
+            Scope::new(program).run(ChangeSchemaInMemory::DropColumn {
                 db: database_id,
                 namespace: namespace.id,
                 table: btree.name.clone(),
@@ -1326,7 +1327,7 @@ pub fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 flag: CookieFlag::None,
             });
-            program.emit_insn(Insn::AddColumn {
+            Scope::new(program).run(ChangeSchemaInMemory::AddColumn {
                 data: Box::new(AddColumnData {
                     db: database_id,
                     namespace: namespace.id,
@@ -1452,7 +1453,7 @@ pub fn translate_alter_table(
                 flag: CookieFlag::None,
             });
 
-            program.emit_insn(Insn::RenameTable {
+            Scope::new(program).run(ChangeSchemaInMemory::RenameTable {
                 db: database_id,
                 namespace: namespace.id,
                 from: table_name.to_owned(),
@@ -2018,7 +2019,7 @@ pub fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 flag: CookieFlag::None,
             });
-            program.emit_insn(Insn::AlterColumn {
+            Scope::new(program).run(ChangeSchemaInMemory::AlterColumn {
                 data: Box::new(crate::vdbe::insn::AlterColumnData {
                     db: database_id,
                     namespace: namespace.id,
@@ -2469,17 +2470,13 @@ fn emit_rewrite_table_indexes(
     indexes: &[Arc<Index>],
 ) -> Result<()> {
     for index in indexes {
-        let index_cursor_id = program.alloc_cursor_index(None, index)?;
-        emit_refill_index(
-            program,
+        Scope::new(program).run(BuildIndex {
             resolver,
             namespace,
-            rewritten_table,
+            table: rewritten_table,
             index,
-            index_cursor_id,
-            RegisterOrLiteral::Literal(index.root_page),
-            Some(index.root_page),
-        )?;
+            target: Target::Replace,
+        })?;
     }
     Ok(())
 }
@@ -2743,7 +2740,7 @@ fn translate_rename_virtual_table(
         flag: CookieFlag::None,
     });
 
-    program.emit_insn(Insn::RenameTable {
+    Scope::new(program).run(ChangeSchemaInMemory::RenameTable {
         db: database_id,
         namespace: namespace.id,
         from: old_name.to_owned(),
