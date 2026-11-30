@@ -776,17 +776,66 @@ expect error {
     operator does not exist: date < integer
 }
 
-@setup registered
+# tursopg stores a double precision, a real and a plain numeric in the same
+# way, so it refuses `%` on any of them next to a numeric(p,s) value.
+@compat-gap "operator:numeric % float8"
 test numeric-modulo-double-precision-errors {
-    SELECT n % f FROM registered;
+    CREATE TABLE numeric_and_double (n numeric(10, 2), f double precision);
+    INSERT INTO numeric_and_double VALUES (7.50, 2.5);
+    SELECT n % f FROM numeric_and_double;
 }
 @sqlstate 42883
 expect error {
     operator does not exist: numeric % double precision
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
+    is not supported
+}
+
+@compat-gap "operator:float8 % numeric"
+test double-precision-modulo-numeric-errors {
+    CREATE TABLE double_and_numeric (n numeric(10, 2), f double precision);
+    INSERT INTO double_and_numeric VALUES (7.50, 2.5);
+    SELECT f % n FROM double_and_numeric;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: double precision % numeric
+}
+@sqlstate 0A000
+expect @tursopg error {
+    is not supported
+}
+
+@compat-gap "operator:numeric % float4"
+test numeric-modulo-real-errors {
+    CREATE TABLE numeric_and_real (n numeric(10, 2), r real);
+    INSERT INTO numeric_and_real VALUES (7.50, 2.5);
+    SELECT n % r FROM numeric_and_real;
+}
+@sqlstate 42883
+expect error {
     operator does not exist: numeric % real
+}
+@sqlstate 0A000
+expect @tursopg error {
+    is not supported
+}
+
+@compat-gap "operator:numeric % float8"
+test numeric-modulo-double-precision-cast-errors {
+    CREATE TABLE numeric_and_cast (n numeric(10, 2));
+    INSERT INTO numeric_and_cast VALUES (7.50);
+    SELECT n % 2.5::float8 FROM numeric_and_cast;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric % double precision
+}
+@sqlstate 0A000
+expect @tursopg error {
+    is not supported
 }
 
 # tursopg gives the type text to a jsonb or inet value that a cast returns.

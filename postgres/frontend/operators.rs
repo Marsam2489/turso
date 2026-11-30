@@ -41,6 +41,8 @@ pub(crate) struct Operator {
 ///    `OPERATORS_RUN_BY_CORE`: the operator signatures of that type in core
 ///    decide whether the operator exists. The rows are not asked.
 /// 3. No row can take the operands: the operator is refused with 42883.
+///    `%` on a registered numeric and a REAL is refused with 0A000: see
+///    `check_numeric_remainder`.
 /// 4. A string literal is next to an operand of a number type, and a row
 ///    takes two operands of that type: the literal is read as that type.
 /// 5. An operand is of type bytea: the row of bytea takes the operands, and a
@@ -68,6 +70,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
             .collect();
         check_operator(op, &oids)?;
     }
+    check_numeric_remainder(op, &types)?;
     if has_bytea(&types) {
         if let Some(choice) = bytea_operator_choice(op, &types) {
             return choice;
@@ -204,6 +207,26 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
         cast_operands: vec![bytea_is_left, !bytea_is_left],
         function: None,
     })))
+}
+
+/// FIXME(pg-catalog): PostgreSQL has `numeric % numeric` (1762) but no `numeric % double precision` or `numeric % real`. The engine stores a plain `numeric` value as REAL, the same as a double precision or a real, so it cannot tell which of these rows takes the operands. A type for each value, with pg_cast and pg_operator to decide, replaces this: it picks 1762 for a numeric and refuses a double precision with 42883.
+/// Fails with SQLSTATE 0A000 for `%` on a value of the registered type
+/// numeric, such as a `numeric(10,2)` column, and a REAL value.
+fn check_numeric_remainder(op: &str, types: &[Option<Checked>]) -> Result<()> {
+    let [Some(left), Some(right)] = types else {
+        return Ok(());
+    };
+    let is_numeric = |ty: &Checked| ty.engine.is_none() && ty.oid == NUMERIC;
+    let is_real = |ty: &Checked| ty.engine == Some(EngineType::Real);
+    if op != "%" || !((is_numeric(left) && is_real(right)) || (is_real(left) && is_numeric(right)))
+    {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "% on a numeric(p,s) value and a plain numeric, real or double precision value is not supported, because the engine stores these three types in the same way",
+        None,
+    ))
 }
 
 /// The choice of the row `row` of bytea: both operands are read as bytea.

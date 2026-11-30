@@ -84,7 +84,7 @@ SELECT 10 / 3.0;         -- 3.333... (real division)
 SELECT CAST(10 AS REAL) / 3;  -- 3.333...
 ```
 
-`%` casts both operands to integers first, so `7.5 % 2` is `1.0`. Through the PostgreSQL frontend, `%` and `mod()` with a non-integer operand compute the exact decimal remainder, as PostgreSQL does for `numeric`: `7.5 % 2` is `1.5`, `-7.5 % 2` is `-1.5`, `0.1 % 0.03` is `0.01`, and `9007199254740993 % 2.5` is `0.5`. The result is a double precision value. PostgreSQL rejects `%` on `double precision` and `real` values, but the PostgreSQL frontend computes it, because it stores these values and plain `numeric` values in the same way.
+`%` casts both operands to integers first, so `7.5 % 2` is `1.0`. Through the PostgreSQL frontend, `%` and `mod()` with a non-integer operand compute the exact decimal remainder, as PostgreSQL does for `numeric`: `7.5 % 2` is `1.5`, `-7.5 % 2` is `-1.5`, `0.1 % 0.03` is `0.01`, and `9007199254740993 % 2.5` is `0.5`. The result is a double precision value. PostgreSQL rejects `%` on `double precision` and `real` values, but the PostgreSQL frontend computes it, because it stores these values and plain `numeric` values in the same way. For the same reason, `%` on a `numeric(p,s)` value, such as a `numeric(10,2)` column, and a plain `numeric`, `real` or `double precision` value fails with SQLSTATE 0A000.
 
 A REAL operand is read as the shortest decimal that reads back as the same double. For a literal with a large negative exponent this decimal can differ from the literal, so `1 % 1e-300` gives `1e-304`, where PostgreSQL gives `0`.
 

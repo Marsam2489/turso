@@ -2159,6 +2159,23 @@ expect {
     1.5
 }
 
+# tursopg stores a plain numeric as a double precision, and PostgreSQL has no
+# `%` on a numeric and a double precision.
+@compat-gap "operator:numeric % numeric"
+test remainder-of-numeric-columns-keeps-the-fraction {
+    CREATE TABLE amounts (a numeric(10, 2), b numeric);
+    INSERT INTO amounts VALUES (7.50, 2.5), (-7.25, 0.5);
+    SELECT a % b, b % a FROM amounts ORDER BY a;
+}
+expect {
+    -0.25|0.50
+    0.00|2.50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    is not supported
+}
+
 test remainder-of-fraction-by-zero {
     SELECT 7.5 % 0;
 }
