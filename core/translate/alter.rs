@@ -5,6 +5,8 @@ use crate::dialect::{
     RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::schema_change::{CookieFlag, SetSchemaCookie};
+use crate::ops::Scope;
 use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
@@ -46,7 +48,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, AddColumnData, Insn, RegisterOrLiteral},
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -1041,11 +1043,10 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
 
             program.emit_insn(Insn::DropColumn {
@@ -1320,11 +1321,10 @@ pub fn translate_alter_table(
                     statement: input,
                 }),
             )?;
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
             program.emit_insn(Insn::AddColumn {
                 data: Box::new(AddColumnData {
@@ -1439,19 +1439,17 @@ pub fn translate_alter_table(
             )?;
 
             if let Some(temp_schema_version) = temp_schema_version {
-                program.emit_insn(Insn::SetCookie {
+                Scope::new(program).run(SetSchemaCookie {
                     db: crate::TEMP_DB_ID,
-                    cookie: Cookie::SchemaVersion,
                     value: temp_schema_version as i32 + 1,
-                    p5: 0,
+                    flag: CookieFlag::None,
                 });
             }
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
 
             program.emit_insn(Insn::RenameTable {
@@ -1945,11 +1943,10 @@ pub fn translate_alter_table(
                 .emit(program, &cmd_context, &catalog_cmd)?;
 
             if let Some(temp_schema_version) = temp_schema_version {
-                program.emit_insn(Insn::SetCookie {
+                Scope::new(program).run(SetSchemaCookie {
                     db: crate::TEMP_DB_ID,
-                    cookie: Cookie::SchemaVersion,
                     value: temp_schema_version as i32 + 1,
-                    p5: 0,
+                    flag: CookieFlag::None,
                 });
             }
 
@@ -2016,11 +2013,10 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
             program.emit_insn(Insn::AlterColumn {
                 data: Box::new(crate::vdbe::insn::AlterColumnData {
@@ -2741,11 +2737,10 @@ fn translate_rename_virtual_table(
     let schema_cur = cmd_context.sqlite_schema_cursor(program);
 
     // Bump schema cookie
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     program.emit_insn(Insn::RenameTable {

@@ -6,6 +6,8 @@ use crate::function::Func;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
+use crate::ops::schema_change::{CookieFlag, DestroyBtree, ReloadSchemaRows, SetSchemaCookie};
+use crate::ops::Scope;
 use crate::schema::{
     Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
 };
@@ -25,7 +27,7 @@ use crate::translate::{
 use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
-use crate::vdbe::insn::{to_u32, ClearBtreeCount, Cookie};
+use crate::vdbe::insn::{to_u32, ClearBtreeCount};
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
@@ -368,19 +370,18 @@ pub fn translate_create_index(
     )?;
 
     let current_schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: current_schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
     // Parse the schema table to get the index root page and add new index to Schema
     let escaped_idx_name = escape_sql_string_literal(&resolver.mangle_name(namespace, &idx_name));
     let parse_schema_where_clause = format!("name = '{escaped_idx_name}' AND type = 'index'");
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(parse_schema_where_clause),
-        trigger_target_database_id: None,
+        filter: Some(parse_schema_where_clause),
+        trigger_target_db: None,
     });
     cmd_context.close_sqlite_schema_cursor(program);
 
@@ -1485,11 +1486,10 @@ pub fn translate_drop_index(
     )?;
 
     let current_schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: current_schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     let index = maybe_index.unwrap();
@@ -1501,11 +1501,9 @@ pub fn translate_drop_index(
         });
     } else {
         // Destroy index btree
-        program.emit_insn(Insn::Destroy {
+        Scope::new(program).run(DestroyBtree {
             db: database_id,
             root: index.root_page,
-            former_root_reg: 0,
-            is_temp: 0,
         });
     }
 

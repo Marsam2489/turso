@@ -1,7 +1,7 @@
 //! A value in a register of its own, for later operations to name.
 
 use super::{row::Value, Operation};
-use crate::{turso_assert_eq, vdbe::builder::ProgramBuilder};
+use crate::{turso_assert, turso_assert_eq, vdbe::builder::ProgramBuilder};
 
 /// A value that an earlier operation made, for a later operation to name.
 #[derive(Debug, Clone, Copy)]
@@ -22,5 +22,86 @@ impl Operation for NewVal {
         let reg = program.alloc_register();
         self.0.lower(program, reg);
         Val { reg }
+    }
+}
+
+impl Val {
+    /// A seam of the migration: the handle of a register that hand-written
+    /// code allocated. An operation can then read the register, or write it
+    /// with [`Store`].
+    ///
+    /// A use of this function is a place where a raw register still crosses
+    /// into the operations, for example a root page register that crosses
+    /// the `Catalog` trait. Count the uses with `rg 'seam_from_register'`.
+    /// The count can only go down.
+    pub fn seam_from_register(reg: usize) -> Self {
+        Self { reg }
+    }
+}
+
+/// Writes the value to the register of `into`. The value that was there is
+/// lost.
+///
+/// Only for a handle of [`Val::seam_from_register`]: hand-written code
+/// shares the register with a later instruction, so the value cannot get a
+/// register of its own. Sites: the first scratch register of DROP TABLE
+/// (`core/translate/schema/sqlite_schema_rows.rs`).
+pub struct Store {
+    pub into: Val,
+    pub value: Value,
+}
+
+impl Operation for Store {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        turso_assert_eq!(
+            self.value.columns(),
+            1,
+            "a handle names a value of one column"
+        );
+        self.value.lower(program, self.into.reg);
+    }
+}
+
+/// Puts the value in a new register and gives its handle, as [`NewVal`]
+/// does, and marks the instruction as a constant. The program then sets the
+/// value once, after all other instructions, also when the operation runs
+/// inside a loop.
+///
+/// The constants of a program are set in the order in which they were made.
+pub struct NewConstant(pub Value);
+
+impl Operation for NewConstant {
+    type Output = Val;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Val {
+        turso_assert!(
+            matches!(self.0, Value::Text(_) | Value::Int(_) | Value::Null),
+            "a constant is a value that one instruction with no input gives"
+        );
+        let reg = program.alloc_register();
+        self.0.lower(program, reg);
+        program.mark_last_insn_constant();
+        Val { reg }
+    }
+}
+
+/// A cursor that is open.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenCursor {
+    pub(super) cursor: usize,
+}
+
+impl OpenCursor {
+    /// A seam of the migration: the handle of a cursor that hand-written
+    /// code allocated and opened.
+    ///
+    /// A use of this function is a place where a raw cursor number still
+    /// crosses into the operations, for example the `sqlite_schema` cursor
+    /// of `CmdContext`. Count the uses with `rg 'seam_from_cursor_id'`. The
+    /// count can only go down.
+    pub fn seam_from_cursor_id(cursor: usize) -> Self {
+        Self { cursor }
     }
 }

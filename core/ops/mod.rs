@@ -10,13 +10,15 @@
 //! `SPEC.md` in this folder is the plan for the layer and says what is
 //! implemented.
 
+pub mod plain_rows;
 mod row;
 pub mod rowid_watermark;
+pub mod schema_change;
 pub mod table_rows;
 mod val;
 
 pub use row::{EmitRow, RowBuffer, Value};
-pub use val::NewVal;
+pub use val::{NewConstant, NewVal, OpenCursor, Store, Val};
 
 use crate::vdbe::builder::ProgramBuilder;
 

@@ -3,9 +3,10 @@ mod sqlite_schema_rows;
 
 pub use sqlite_schema_rows::SqliteCatalog;
 pub(crate) use sqlite_schema_rows::{
-    alloc_sqlite_schema_cursor, emit_delete_sequence_backing_table_row,
-    emit_open_sqlite_schema_cursor, emit_schema_entry, open_sqlite_schema_for_write,
-    SchemaEntryType,
+    add_schema_row, alloc_sqlite_schema_cursor, column as sqlite_schema_column,
+    emit_delete_sequence_backing_table_row, emit_open_sqlite_schema_cursor, emit_schema_entry,
+    open_schema_table, open_sqlite_schema_for_write, statement_schema_table, SchemaEntryType,
+    SchemaRow,
 };
 
 use crate::dialect::{
@@ -20,6 +21,13 @@ use crate::ext::VTabImpl;
 use crate::function::{Deterministic, Func, ResultType, ReturnType};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::plain_rows::{
+    DeleteRows, Filler, OpenCapture, OpenPlainTable, Reads, Root, RowidRead, Stop, Test,
+};
+use crate::ops::schema_change::{
+    CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
+};
+use crate::ops::{NewConstant, Scope, Value as RowValue};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
@@ -30,7 +38,7 @@ use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
-use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
+use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_type::{
     base_value_type, decode_type, first_and_third_arguments, iif_values, query_column_type,
     value_type, BuiltinType, ExprType,
@@ -1363,12 +1371,11 @@ pub fn translate_create_table(
         }
     }
 
-    let cdc_table = prepare_cdc_if_necessary(
-        program,
-        resolver.schema(),
-        database_id,
-        Some(SQLITE_TABLEID),
-    )?;
+    let capture = Scope::new(program).run(OpenCapture {
+        resolver,
+        db: database_id,
+        changed_table: SQLITE_TABLEID,
+    })?;
 
     let create_btree_label = program.allocate_label();
     let database_format_reg = program.alloc_register();
@@ -1401,25 +1408,25 @@ pub fn translate_create_table(
             s.get_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
                 .is_none()
         }) {
-        let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
-        let seq_table_root_reg = program.alloc_register();
-        program.emit_insn(Insn::CreateBtree {
+        let schema_table = open_schema_table(program, resolver, database_id);
+        let cx = &mut Scope::new(program);
+        let seq_table_root = cx.run(NewBtree {
             db: database_id,
-            root: seq_table_root_reg,
             flags: CreateBTreeFlags::new_table(),
         });
 
         let seq_sql = "CREATE TABLE sqlite_sequence(name,seq)";
-        emit_schema_entry(
-            program,
-            resolver,
-            sqlite_schema_cursor_id,
-            cdc_table.as_ref().map(|x| x.0),
-            SchemaEntryType::Table,
-            SQLITE_SEQUENCE_TABLE_NAME,
-            SQLITE_SEQUENCE_TABLE_NAME,
-            seq_table_root_reg,
-            Some(seq_sql.to_string()),
+        add_schema_row(
+            cx,
+            &schema_table,
+            capture.as_ref(),
+            SchemaRow {
+                entry_type: SchemaEntryType::Table,
+                name: SQLITE_SEQUENCE_TABLE_NAME,
+                tbl_name: SQLITE_SEQUENCE_TABLE_NAME,
+                root_page: RowValue::Of(seq_table_root),
+                sql: Some(seq_sql.to_string()),
+            },
         )?;
         true
     } else {
@@ -1618,11 +1625,10 @@ pub fn translate_create_table(
 
     program.preassign_label_to_next_insn(parse_schema_label);
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     let escaped_tbl_name = escape_sql_string_literal(&mangled_tbl_name);
@@ -1642,10 +1648,10 @@ pub fn translate_create_table(
         parse_schema_where_clause.push_str(" OR tbl_name = 'sqlite_sequence'");
     }
 
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(parse_schema_where_clause),
-        trigger_target_database_id: None,
+        filter: Some(parse_schema_where_clause),
+        trigger_target_db: None,
     });
 
     Ok(())
@@ -1716,11 +1722,10 @@ pub fn translate_create_schema(
         namespace: id,
         name: normalized_name,
     });
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: MAIN_DB_ID,
-        cookie: Cookie::SchemaVersion,
         value: schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
     Ok(())
 }
@@ -1758,16 +1763,18 @@ pub fn translate_drop_schema(
         db: MAIN_DB_ID,
         namespace: id,
     });
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: MAIN_DB_ID,
-        cookie: Cookie::SchemaVersion,
         value: schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
     Ok(())
 }
 
 pub const SQLITE_TABLEID: &str = "sqlite_schema";
+
+/// The position of the column `name` of `sqlite_sequence`.
+const SQLITE_SEQUENCE_NAME_COLUMN: usize = 0;
 
 /// Check if an automatic PRIMARY KEY index is required for the table.
 /// If so, create a register for the index root page and return it.
@@ -1947,19 +1954,18 @@ pub fn translate_create_virtual_table(
         }),
     )?;
 
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: crate::MAIN_DB_ID,
-        cookie: Cookie::SchemaVersion,
         value: resolver.schema().schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
     let escaped_table_name = escape_sql_string_literal(&table_name);
     let parse_schema_where_clause =
         format!("tbl_name = '{escaped_table_name}' AND type != 'trigger'");
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: crate::MAIN_DB_ID,
-        where_clause: Some(parse_schema_where_clause),
-        trigger_target_database_id: None,
+        filter: Some(parse_schema_where_clause),
+        trigger_target_db: None,
     });
 
     Ok(())
@@ -2126,11 +2132,9 @@ pub fn translate_drop_table(
                 cursor_id,
             });
         } else {
-            program.emit_insn(Insn::Destroy {
+            Scope::new(program).run(DestroyBtree {
                 db: database_id,
                 root: index.root_page,
-                former_root_reg: 0, //  no autovacuum (https://www.sqlite.org/opcode.html#Destroy)
-                is_temp: 0,
             });
         }
 
@@ -2352,53 +2356,27 @@ pub fn translate_drop_table(
     if let Some(seq_table) = resolver.with_schema(database_id, |s| {
         s.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
     }) {
-        let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_table.clone()));
-        let seq_table_name_reg = program.alloc_register();
-        let dropped_table_name_reg = program.emit_string8_new_reg(mangled_name.clone());
-        program.mark_last_insn_constant();
-
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: seq_cursor_id,
-            root_page: seq_table.root_page.into(),
+        let root = Root::Page(seq_table.root_page);
+        let cx = &mut Scope::new(program);
+        let sequence_table = cx.run(OpenPlainTable {
+            table: seq_table,
             db: database_id,
+            root,
         });
-
-        let end_loop_label = program.allocate_label();
-        let loop_start_label = program.allocate_label();
-
-        program.emit_insn(Insn::Rewind {
-            cursor_id: seq_cursor_id,
-            pc_if_empty: end_loop_label,
-        });
-
-        program.preassign_label_to_next_insn(loop_start_label);
-
-        program.emit_column_or_rowid(seq_cursor_id, 0, seq_table_name_reg);
-
-        let continue_loop_label = program.allocate_label();
-        program.emit_insn(Insn::Ne {
-            lhs: seq_table_name_reg,
-            rhs: dropped_table_name_reg,
-            target_pc: continue_loop_label,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::NOCASE,
-        });
-
-        program.emit_insn(Insn::Delete {
-            cursor_id: seq_cursor_id,
-            table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-            is_part_of_update: false,
-        });
-
-        program.preassign_label_to_next_insn(continue_loop_label);
-        program.emit_insn(Insn::Next {
-            cursor_id: seq_cursor_id,
-            pc_if_next: loop_start_label,
-            fullscan: false,
-            is_index: false,
-        });
-
-        program.preassign_label_to_next_insn(end_loop_label);
+        let dropped_table_name = cx.run(NewConstant(RowValue::Text(mangled_name.clone())));
+        cx.run(DeleteRows {
+            table: &sequence_table,
+            tests: vec![Test::equal(SQLITE_SEQUENCE_NAME_COLUMN, dropped_table_name)
+                .without_case()
+                .null_fails()
+                .into()],
+            or_tests: None,
+            reads: Reads::EachBeforeItsTest,
+            rowid: RowidRead::No,
+            filler: Filler::None,
+            stop: Stop::AtTheEnd,
+            capture: None,
+        })?;
     }
 
     // Clean up turso_cdc_version entry for the dropped table (if version table exists)
@@ -2540,11 +2518,10 @@ pub fn translate_drop_table(
     }
 
     let current_schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: current_schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())
@@ -2756,11 +2733,10 @@ fn persist_type_definition(
 /// Marks the transaction as having changed the schema, so that a rollback restores the connection
 /// schema, and bumps the schema cookie of the main database.
 pub(crate) fn emit_schema_cookie(resolver: &Resolver, program: &mut ProgramBuilder) {
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: MAIN_DB_ID,
-        cookie: Cookie::SchemaVersion,
         value: (resolver.schema().schema_version + 1) as i32,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 }
 
@@ -3177,11 +3153,10 @@ pub fn translate_drop_type(
         type_name: normalized_name,
     });
 
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: MAIN_DB_ID,
-        cookie: Cookie::SchemaVersion,
         value: (resolver.schema().schema_version + 1) as i32,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())
