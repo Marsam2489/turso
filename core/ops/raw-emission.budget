@@ -24,7 +24,7 @@
 13 core/translate/foreign_key_check.rs
 16 core/translate/group_by.rs
 2 core/translate/index.rs
-157 core/translate/insert.rs
+101 core/translate/insert.rs
 35 core/translate/integrity_check.rs
 12 core/translate/main_loop/body.rs
 21 core/translate/main_loop/close.rs

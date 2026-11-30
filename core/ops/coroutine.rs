@@ -169,6 +169,52 @@ impl Producer {
     }
 }
 
+impl Producer {
+    /// Reads a row at `head`, from a coroutine that its definition started
+    /// and that no reader read before. The read jumps to `end` when the
+    /// coroutine has no more row. A jump to `head` reads the next row.
+    pub(super) fn read_rows_once(
+        self,
+        program: &mut ProgramBuilder,
+        head: BranchOffset,
+        end: BranchOffset,
+    ) {
+        program.preassign_label_to_next_insn(head);
+        program.emit_insn(Insn::Yield {
+            yield_reg: self.co.yield_reg,
+            end_offset: end,
+            subtype_clear_start_reg: 0,
+            subtype_clear_count: 0,
+        });
+    }
+}
+
+/// Gives the registers of the row that the query in the body of a
+/// coroutine gives: the registers of the result columns that the query
+/// recorded in the program, or else the `count` registers after the
+/// register of the coroutine.
+///
+/// The site runs it right after the body, before other code records other
+/// result columns. Sites: INSERT ... SELECT and an INSERT of a VALUES list
+/// with more than one row (`insert.rs`).
+pub struct RowOfQuery {
+    pub from: Producer,
+    pub count: usize,
+}
+
+impl Operation for RowOfQuery {
+    type Output = Vals;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Vals {
+        Vals {
+            start: program
+                .reg_result_cols_start
+                .unwrap_or(self.from.co.yield_reg + 1),
+            count: self.count,
+        }
+    }
+}
+
 /// Ends the body of the coroutine. A reader that gets no more row leaves
 /// its loop.
 pub struct EndCoroutine(pub CoDefinition);

@@ -9,8 +9,9 @@
 //!
 //! The handle [`TempTable`] is a cursor on a temporary table.
 //! [`OpenTempTable`] makes the table, [`OpenSecondCursor`] gives one more
-//! cursor on it, and [`AppendRow`], [`DeleteRowUnderCursor`] and
-//! [`ClearTempTable`] change its rows.
+//! cursor on it, [`AppendRow`], [`CopyRowIn`], [`DeleteRowUnderCursor`]
+//! and [`ClearTempTable`] change its rows, and [`CloseTempTable`] closes
+//! the cursor.
 //!
 //! A query destination (`QueryDestination` of `plan.rs`) holds the cursor
 //! number of its index, because the code that emits a result row reads it.
@@ -633,6 +634,65 @@ impl Operation for ClearTempTable<'_> {
 
     fn lower(self, program: &mut ProgramBuilder) {
         program.emit_insn(Insn::ResetSorter {
+            cursor_id: self.0.cursor,
+        });
+    }
+}
+
+/// Adds the row `row` at the end of the table, through the cursor `table`.
+///
+/// This is not [`AppendRow`]: the rowid gets a register of its own that no
+/// later operation reads, the insert names no table, and it is marked as an
+/// insert into a temporary table. Sites: the rows of the coroutine of an
+/// INSERT that the statement copies before it writes them, because its
+/// SELECT reads the table that it writes or the table has triggers
+/// (`insert.rs`).
+pub struct CopyRowIn<'a> {
+    pub table: &'a TempTable,
+    pub row: Vals,
+}
+
+impl Operation for CopyRowIn<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let record = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(self.row.start),
+            count: to_u32(self.row.count),
+            dest_reg: to_u32(record),
+            index_name: None,
+            affinity_str: None,
+        });
+        let rowid = program.alloc_register();
+        program.emit_insn(Insn::NewRowid {
+            cursor: self.table.cursor,
+            rowid_reg: rowid,
+            prev_largest_reg: 0,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: self.table.cursor,
+            key_reg: rowid,
+            record_reg: record,
+            // NewRowid does not leave the cursor where the row goes, so the
+            // insert seeks.
+            flag: InsertFlags::new()
+                .require_seek()
+                .is_ephemeral_table_insert(),
+            table_name: String::new(),
+        });
+    }
+}
+
+/// Closes the cursor `0`. Sites: the copy of the rows of an INSERT, after
+/// the statement wrote them (`insert.rs`).
+pub struct CloseTempTable<'a>(pub &'a TempTable);
+
+impl Operation for CloseTempTable<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Close {
             cursor_id: self.0.cursor,
         });
     }

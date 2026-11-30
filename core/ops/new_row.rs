@@ -1,12 +1,12 @@
-//! The steps that only an INSERT takes for the row that it adds: the rowid
-//! of the new row, and the default that replaces a NULL in a NOT NULL
-//! column.
+//! The steps that only an INSERT takes for the row that it adds: the read
+//! of its values from the coroutine of the statement, the rowid of the new
+//! row, and the default that replaces a NULL in a NOT NULL column.
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
 use super::{
     target::Target,
-    val::{OpenCursor, Val},
+    val::{OpenCursor, Val, Vals},
     Operation,
 };
 use crate::{
@@ -58,6 +58,47 @@ impl Operation for CheckGivenRowid {
         program.emit_insn(Insn::Goto {
             target_pc: self.then.label,
         });
+    }
+}
+
+/// The current row of the rows that an INSERT reads from its coroutine.
+#[derive(Debug, Clone, Copy)]
+pub enum SourceRow {
+    /// The registers of the row that the coroutine gave.
+    Coroutine(Vals),
+    /// The row that this cursor is on, in the temporary table that holds a
+    /// copy of the rows of the coroutine.
+    Copy(OpenCursor),
+}
+
+/// Copies the value at `index` of the row `from` to `into`.
+///
+/// Sites: each value of a row of INSERT ... SELECT, or of an INSERT of a
+/// VALUES list with more than one row, into a table or a virtual table
+/// (`insert.rs`).
+pub struct ReadSourceValue {
+    pub from: SourceRow,
+    pub index: usize,
+    pub into: Val,
+}
+
+impl Operation for ReadSourceValue {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        match self.from {
+            SourceRow::Coroutine(row) => program.emit_insn(Insn::Copy {
+                src_reg: row.at(self.index).reg,
+                dst_reg: self.into.reg,
+                extra_amount: 0,
+            }),
+            SourceRow::Copy(cursor) => program.emit_insn(Insn::Column {
+                cursor_id: cursor.cursor,
+                column: self.index,
+                dest: self.into.reg,
+                default: None,
+            }),
+        }
     }
 }
 

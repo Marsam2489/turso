@@ -136,6 +136,12 @@ pub enum Rows<'a, 'r, 's> {
     /// its first row, so a loop inside another loop reads all rows each
     /// time.
     Coroutine(Producer),
+    /// The rows of a coroutine whose definition started it, and that no
+    /// loop read before. The loop does not start the coroutine again, so
+    /// it reads the rows once. Sites: the rows of INSERT ... SELECT and of
+    /// an INSERT of a VALUES list with more than one row, and their copy
+    /// into a temporary table (`insert.rs`).
+    CoroutineOnce(Producer),
     /// The one row that the source holds now. The loop reads nothing.
     /// Sites: the input row of the recursive part of a recursive CTE.
     Current,
@@ -246,6 +252,10 @@ impl Operation for BeginLoop<'_, '_, '_> {
             }
             Rows::Coroutine(producer) => {
                 producer.read_rows(program, start.label, end.label);
+                Advance::StartAgain
+            }
+            Rows::CoroutineOnce(producer) => {
+                producer.read_rows_once(program, start.label, end.label);
                 Advance::StartAgain
             }
             Rows::Current => {
