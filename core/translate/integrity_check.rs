@@ -178,7 +178,7 @@ fn translate_integrity_check_for_schema(
         max_errors,
         roots: root_pages,
         dropped_roots,
-        database_name: database_name.to_string(),
+        database_name,
     });
 
     // 2) For each ordinary btree table, scan every row and validate:
