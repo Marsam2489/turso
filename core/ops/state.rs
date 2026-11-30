@@ -84,6 +84,18 @@ impl Place {
     pub fn seam_from_label(label: BranchOffset) -> Self {
         Self { label }
     }
+
+    /// The place of a label that the lowering of an operation in another
+    /// file of this folder owns.
+    pub(super) fn from_label(label: BranchOffset) -> Self {
+        Self { label }
+    }
+
+    /// The label of the place, for the lowering of an operation in another
+    /// file of this folder.
+    pub(super) fn label(self) -> BranchOffset {
+        self.label
+    }
 }
 
 /// A value that is 0 or 1 and that the statement changes while it runs.

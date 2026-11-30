@@ -13,6 +13,7 @@ use super::{
     select::first_aggregate_without_over_clause,
 };
 use crate::ops::{
+    coroutine::{BeginCoroutine, EndCoroutine},
     state::{EndSkip, SkipAfterFirstRun},
     subroutine::{
         BeginFillOnce, BeginSub, Call, DeclareSub, EndFillOnce, Entry, ReturnOrContinue, Sub,
@@ -2186,31 +2187,16 @@ pub fn emit_from_clause_subquery(
     plan: &mut Plan,
     t_ctx: &mut TranslateCtx,
 ) -> Result<usize> {
-    let yield_reg = program.alloc_register();
-    let coroutine_implementation_start_offset = program.allocate_label();
-
-    // Set up the coroutine yield destination for the plan
+    // The parent query finds the coroutine in the destination of the plan:
+    // the register that it jumps to and from the subquery with, and the
+    // start of the body, to run the subquery again.
+    let definition = Scope::new(program).run(BeginCoroutine);
     match plan.select_query_destination_mut() {
-        Some(QueryDestination::CoroutineYield {
-            yield_reg: y,
-            coroutine_implementation_start,
-        }) => {
-            // The parent query will use this register to jump to/from the subquery.
-            *y = yield_reg;
-            // The parent query will use this register to reinitialize the coroutine when it needs to run multiple times.
-            *coroutine_implementation_start = coroutine_implementation_start_offset;
+        Some(destination @ QueryDestination::CoroutineYield { .. }) => {
+            *destination = definition.destination();
         }
         _ => unreachable!("emit_from_clause_subquery called on non-subquery"),
     }
-
-    let subquery_body_end_label = program.allocate_label();
-
-    program.emit_insn(Insn::InitCoroutine {
-        yield_reg,
-        jump_on_definition: subquery_body_end_label,
-        start_offset: coroutine_implementation_start_offset,
-    });
-    program.preassign_label_to_next_insn(coroutine_implementation_start_offset);
 
     // Coroutine bodies may be re-invoked from an outer loop (e.g. as the inner
     // side of a LEFT JOIN). Emit under `nested()` so that HashClose for any
@@ -2237,8 +2223,7 @@ pub fn emit_from_clause_subquery(
         })
     })?;
 
-    program.emit_insn(Insn::EndCoroutine { yield_reg });
-    program.preassign_label_to_next_insn(subquery_body_end_label);
+    Scope::new(program).run(EndCoroutine(definition));
     Ok(result_column_start_reg)
 }
 
