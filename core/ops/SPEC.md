@@ -185,7 +185,7 @@ used. It may not share a register that was not shared, or stop sharing one that 
 |---|---|
 | The gate (section 7): `core/vdbe/operands.rs`, `core/vdbe/compare.rs`, `scripts/bytecode-diff.sh` | Done. No CI job yet. |
 | `Scope`, `Operation` | Done. |
-| Constant result row (5.2): `EmitRow`, `RowBuffer`, `Value` | Done. Used by a first part of `core/translate/pragma.rs`. |
+| Constant result row (5.2): `EmitRow`, `RowBuffer`, `Value` | Done. Used by all result rows of `core/translate/pragma.rs`. |
 | Handles of section 3 other than `RowBuffer` | Not started. |
 | Function call (5.3) | Not started. |
 | Rows of an internal table (5.1) | Not started here. A first form is on tursodatabase/turso#12698. |

@@ -3,7 +3,8 @@
 
 use super::Operation;
 use crate::{
-    turso_assert_eq,
+    storage::wal::CheckpointMode,
+    turso_assert, turso_assert_eq,
     vdbe::{
         builder::ProgramBuilder,
         insn::{Cookie, Insn},
@@ -27,11 +28,26 @@ impl RowBuffer {
     }
 }
 
-/// One column of a row.
+/// One column of a row, or some columns that follow each other and that one
+/// instruction fills.
 #[derive(Debug, Clone)]
 pub enum Value {
     Int(i64),
+    /// An integer that the `Int64` instruction writes. `Int` uses the
+    /// `Integer` instruction.
+    Int64(i64),
     Text(String),
+    Null,
+    /// `columns` columns that one `Null` instruction fills.
+    Nulls {
+        columns: usize,
+    },
+    /// The 3 columns that a checkpoint of database `db` gives: busy, log and
+    /// checkpointed.
+    Checkpoint {
+        db: usize,
+        mode: CheckpointMode,
+    },
     /// The value of a cookie of the header of database `db`.
     Cookie {
         db: usize,
@@ -79,10 +95,48 @@ impl From<&str> for Value {
 }
 
 impl Value {
+    /// The number of columns that the value fills.
+    fn columns(&self) -> usize {
+        match self {
+            Self::Nulls { columns } => *columns,
+            Self::Checkpoint { .. } => 3,
+            Self::Int(_)
+            | Self::Int64(_)
+            | Self::Text(_)
+            | Self::Null
+            | Self::Cookie { .. }
+            | Self::PageCount { .. }
+            | Self::JournalMode { .. }
+            | Self::MaxPageCount { .. } => 1,
+        }
+    }
+
     fn lower(self, program: &mut ProgramBuilder, dest: usize) {
         program.emit_insn(match self {
             Self::Int(value) => Insn::Integer { value, dest },
+            Self::Int64(value) => Insn::Int64 {
+                _p1: 0,
+                out_reg: dest,
+                _p3: 0,
+                value,
+            },
             Self::Text(value) => Insn::String8 { value, dest },
+            Self::Null => Insn::Null {
+                dest,
+                dest_end: None,
+            },
+            Self::Nulls { columns } => {
+                turso_assert!(columns > 0, "a value fills one column or more");
+                Insn::Null {
+                    dest,
+                    dest_end: Some(dest + columns - 1),
+                }
+            }
+            Self::Checkpoint { db, mode } => Insn::Checkpoint {
+                database: db,
+                checkpoint_mode: mode,
+                dest,
+            },
             Self::Cookie { db, cookie } => Insn::ReadCookie { db, dest, cookie },
             Self::PageCount { db } => Insn::PageCount { db, dest },
             Self::JournalMode { db, new_mode } => Insn::JournalMode { db, dest, new_mode },
@@ -93,7 +147,7 @@ impl Value {
 
 /// Gives one row to the caller of the statement.
 ///
-/// The lowering writes each value to its column, in the order of the
+/// The lowering writes each value to its columns, in the order of the
 /// columns, and then emits `ResultRow`.
 pub struct EmitRow<V> {
     into: Option<RowBuffer>,
@@ -107,7 +161,7 @@ impl<V: IntoIterator<Item = Value>> EmitRow<V> {
     }
 
     /// A row in the registers of `row`. The values of the row before it are
-    /// lost. `values` must have one value for each column of `row`.
+    /// lost. `values` must fill each column of `row`.
     pub fn into(row: RowBuffer, values: V) -> Self {
         Self {
             into: Some(row),
@@ -121,17 +175,21 @@ impl<V: IntoIterator<Item = Value>> Operation for EmitRow<V> {
 
     fn lower(self, program: &mut ProgramBuilder) {
         let values: Vec<Value> = self.values.into_iter().collect();
+        let columns: usize = values.iter().map(Value::columns).sum();
         let row = match self.into {
             Some(row) => row,
-            None => RowBuffer::declare(program, values.len()),
+            None => RowBuffer::declare(program, columns),
         };
         turso_assert_eq!(
-            values.len(),
+            columns,
             row.columns,
-            "a row needs one value for each of its columns"
+            "the values of a row must fill each of its columns"
         );
-        for (column, value) in values.into_iter().enumerate() {
+        let mut column = 0;
+        for value in values {
+            let width = value.columns();
             value.lower(program, row.start + column);
+            column += width;
         }
         program.emit_insn(Insn::ResultRow {
             start_reg: row.start,
