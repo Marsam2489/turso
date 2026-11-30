@@ -7,7 +7,7 @@
 #   scripts/raw-emission.sh update    # write the counts of today as the new budget
 #
 # Translator code is moving onto the operations of core/ops (see core/ops/SPEC.md).
-# The budget in core/ops/raw-emission-budget.txt holds, for each file of
+# The budget in core/ops/raw-emission.budget holds, for each file of
 # core/translate, core/dialect and postgres/frontend, the number of calls that
 # allocate a register, a label or a cursor, or emit an instruction, by hand.
 # A change may lower a count. It may not raise one: new code uses an operation.
@@ -16,7 +16,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUDGET="$ROOT/core/ops/raw-emission-budget.txt"
+BUDGET="$ROOT/core/ops/raw-emission.budget"
 PATTERN='\b(emit_insn|emit_result_row|emit_int|emit_bool|emit_null|emit_string8|emit_string8_new_reg|alloc_register|alloc_registers|allocate_label|alloc_cursor_id|alloc_cursor_id_keyed|preassign_label_to_next_insn)\('
 
 count() {
