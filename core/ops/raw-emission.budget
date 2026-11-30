@@ -32,7 +32,7 @@
 38 core/translate/main_loop/hash.rs
 10 core/translate/main_loop/in_seek.rs
 11 core/translate/main_loop/init.rs
-17 core/translate/main_loop/multi_index.rs
+16 core/translate/main_loop/multi_index.rs
 10 core/translate/main_loop/open.rs
 2 core/translate/main_loop/seek.rs
 3 core/translate/mod.rs

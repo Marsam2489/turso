@@ -25,15 +25,14 @@ use crate::{
     emit_explain,
     ops::{
         eval::JumpUnless,
-        row_loop::{BeginLoop, DeclareLoop, EndLoop, RowLoop, Rows, Steps},
+        row_loop::{BeginLoop, DeclareLoop, EndLoop, Loop, RowLoop, Rows, Steps},
         seek::{KeyRegisters, SeekRows},
-        state::{
-            DeclareFlag, EndSkip, Flag, LeaveWhenSet, SetFlag, SkipAfterFirstRun, SkipWhenSet,
-        },
+        state::{DeclareFlag, Flag, LeaveWhenSet, SetFlag, SkipAfterFirstRun, SkipWhenSet},
         subroutine::{
             BeginSub, Call, DeclareSub, Entry, ForgetCaller, Return, ReturnOrContinue, Sub,
         },
-        Jump, NewTarget, OpenCursor, PlaceTarget, PlaceWith, Scope, Target, Val,
+        Block, Jump, NewTarget, OpenCursor, Opens, PlaceTarget, PlaceWith, Repeat, Scope, Target,
+        TryOpens, Val,
     },
     schema::{Index, IndexColumn, Table},
     translate::{

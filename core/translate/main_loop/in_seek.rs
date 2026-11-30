@@ -131,88 +131,87 @@ pub(super) fn open_in_seek_source_cursor(
 ) -> Result<CursorID> {
     match source {
         InSeekSource::LiteralList { values, affinity } => {
-            let filled_once = if values.iter().all(|value| value.is_constant(resolver)) {
-                Some(Scope::new(program).run(SkipAfterFirstRun))
-            } else {
-                None
-            };
-            let collation = index
-                .as_ref()
-                .and_then(|idx| idx.columns.first())
-                .map_or(CollationSeq::BINARY, |c| c.collation);
-            let ephemeral_index = Arc::new(Index {
-                name: String::new(),
-                table_name: String::new(),
-                root_page: 0,
-                columns: crate::alloc::try_vec![IndexColumn {
+            let filled_once = values
+                .iter()
+                .all(|value| value.is_constant(resolver))
+                .then_some(SkipAfterFirstRun);
+            Scope::new(program).run(filled_once.over(|cx| -> Result<CursorID> {
+                let program = cx.seam_program();
+                let collation = index
+                    .as_ref()
+                    .and_then(|idx| idx.columns.first())
+                    .map_or(CollationSeq::BINARY, |c| c.collation);
+                let ephemeral_index = Arc::new(Index {
                     name: String::new(),
-                    order: SortOrder::Asc,
-                    nulls_order: None,
-                    pos_in_table: 0,
-                    collation,
-                    explicit_collation: None,
-                    default: None,
-                    expr: None,
-                }]?,
-                unique: true,
-                ephemeral: true,
-                has_rowid: false,
-                where_clause: None,
-                index_method: None,
-                on_conflict: None,
-                constraint_name: None,
-            });
-            let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
-            program.emit_insn(Insn::OpenEphemeral {
-                cursor_id: eph_cursor,
-                is_table: false,
-            });
-            let val_reg = program.alloc_register();
-            let record_reg = program.alloc_register();
-            let affinity_str = affinity.aff_mask().to_string();
-            // Each value takes at least three instructions: the value, MakeRecord
-            // and IdxInsert.
-            program.reserve_insns(values.len() * 3);
-            for value in values.iter() {
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(table_references),
-                    value,
-                    val_reg,
-                    resolver,
-                    NoConstantOptReason::InListEphemeral,
-                )?;
-                if let Some(index) = index {
-                    encode_seek_keys_for_custom_types(
-                        program,
-                        table_references,
-                        index,
-                        val_reg,
-                        [Some(value)],
-                        0,
-                        Some(&affinity_str),
-                        resolver,
-                    )?;
-                }
-                program.emit_insn(Insn::MakeRecord {
-                    start_reg: to_u32(val_reg),
-                    count: 1,
-                    dest_reg: to_u32(record_reg),
-                    index_name: None,
-                    affinity_str: index.is_none().then(|| affinity_str.clone()),
+                    table_name: String::new(),
+                    root_page: 0,
+                    columns: crate::alloc::try_vec![IndexColumn {
+                        name: String::new(),
+                        order: SortOrder::Asc,
+                        nulls_order: None,
+                        pos_in_table: 0,
+                        collation,
+                        explicit_collation: None,
+                        default: None,
+                        expr: None,
+                    }]?,
+                    unique: true,
+                    ephemeral: true,
+                    has_rowid: false,
+                    where_clause: None,
+                    index_method: None,
+                    on_conflict: None,
+                    constraint_name: None,
                 });
-                program.emit_insn(Insn::IdxInsert {
+                let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
+                program.emit_insn(Insn::OpenEphemeral {
                     cursor_id: eph_cursor,
-                    record_reg,
-                    unpacked_start: Some(val_reg),
-                    unpacked_count: Some(1),
-                    flags: IdxInsertFlags::new().no_op_duplicate(),
+                    is_table: false,
                 });
-            }
-            if let Some(filled_once) = filled_once {
-                Scope::new(program).run(EndSkip(filled_once));
-            }
-            Ok(eph_cursor)
+                let val_reg = program.alloc_register();
+                let record_reg = program.alloc_register();
+                let affinity_str = affinity.aff_mask().to_string();
+                // Each value takes at least three instructions: the value, MakeRecord
+                // and IdxInsert.
+                program.reserve_insns(values.len() * 3);
+                for value in values.iter() {
+                    translate_expr_no_constant_opt(
+                        program,
+                        Some(table_references),
+                        value,
+                        val_reg,
+                        resolver,
+                        NoConstantOptReason::InListEphemeral,
+                    )?;
+                    if let Some(index) = index {
+                        encode_seek_keys_for_custom_types(
+                            program,
+                            table_references,
+                            index,
+                            val_reg,
+                            [Some(value)],
+                            0,
+                            Some(&affinity_str),
+                            resolver,
+                        )?;
+                    }
+                    program.emit_insn(Insn::MakeRecord {
+                        start_reg: to_u32(val_reg),
+                        count: 1,
+                        dest_reg: to_u32(record_reg),
+                        index_name: None,
+                        affinity_str: index.is_none().then(|| affinity_str.clone()),
+                    });
+                    program.emit_insn(Insn::IdxInsert {
+                        cursor_id: eph_cursor,
+                        record_reg,
+                        unpacked_start: Some(val_reg),
+                        unpacked_count: Some(1),
+                        flags: IdxInsertFlags::new().no_op_duplicate(),
+                    });
+                }
+                Ok(eph_cursor)
+            }))
         }
         InSeekSource::Subquery { cursor_id } => Ok(*cursor_id),
     }

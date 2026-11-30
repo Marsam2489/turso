@@ -228,102 +228,75 @@ fn emit_in_seek_multi_index_branch(
     program.emit_insn(Insn::NullRow {
         cursor_id: ephemeral_cursor_id,
     });
-    let values = Scope::new(program).run(BeginLoop {
+    let values = BeginLoop {
         of: values,
         rows: Rows::Scan {
             cursor: OpenCursor::seam_from_cursor_id(ephemeral_cursor_id),
             direction: IterationDirection::Forwards,
             counted_as: Steps::Search,
         },
-    })?;
-    let key = emit_in_seek_key(
-        program,
-        table_references,
-        &t_ctx.resolver,
-        branch.index.as_ref(),
-        source,
-        ephemeral_cursor_id,
-        values.next(),
-    )?;
-
-    let matches = if let Some(branch_cursor_id) = branch_cursor_id {
-        let matches = Scope::new(program).run(BeginLoop {
-            of: matches,
-            rows: Rows::IndexKey {
+    };
+    Scope::new(program).run(values.try_with(|cx, values| -> Result<()> {
+        let key = emit_in_seek_key(
+            cx.seam_program(),
+            table_references,
+            &t_ctx.resolver,
+            branch.index.as_ref(),
+            source,
+            ephemeral_cursor_id,
+            values.next(),
+        )?;
+        // The rows that match the value: the entries of the index with the
+        // key, or the row with the key as its rowid.
+        let rows = match branch_cursor_id {
+            Some(branch_cursor_id) => Rows::IndexKey {
                 cursor: OpenCursor::seam_from_cursor_id(branch_cursor_id),
                 key,
             },
-        })?;
-        program.emit_insn(Insn::IdxRowId {
-            cursor_id: branch_cursor_id,
-            dest: rowid_reg,
-        });
-        if let Some(r) = &branch.union_residuals {
-            emit_multi_index_or_residual_filters(
-                program,
-                t_ctx,
-                table_references,
-                &r.post_filter_exprs,
-                branch_next,
-                Some(branch_cursor_id),
-                table_cursor_id,
-                r.requires_table_cursor,
-            )?;
-        }
-        emit_multi_index_rowset_update(
-            program,
-            is_intersection,
-            branch_idx,
-            rowid_reg,
-            rowset1_reg,
-            current_read_rowset,
-            current_write_rowset,
-            branch_next,
-            found_in_prev_label,
-        );
-        matches
-    } else {
-        let matches = Scope::new(program).run(BeginLoop {
-            of: matches,
-            rows: Rows::RowWithRowid {
+            None => Rows::RowWithRowid {
                 cursor: OpenCursor::seam_from_cursor_id(table_cursor_id),
                 rowid: key,
             },
-        })?;
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: rowid_reg,
-        });
-        if let Some(r) = &branch.union_residuals {
-            emit_multi_index_or_residual_filters(
+        };
+        let matches = BeginLoop { of: matches, rows };
+        cx.run(matches.try_over(|cx| -> Result<()> {
+            let program = cx.seam_program();
+            program.emit_insn(match branch_cursor_id {
+                Some(branch_cursor_id) => Insn::IdxRowId {
+                    cursor_id: branch_cursor_id,
+                    dest: rowid_reg,
+                },
+                None => Insn::RowId {
+                    cursor_id: table_cursor_id,
+                    dest: rowid_reg,
+                },
+            });
+            if let Some(r) = &branch.union_residuals {
+                emit_multi_index_or_residual_filters(
+                    program,
+                    t_ctx,
+                    table_references,
+                    &r.post_filter_exprs,
+                    branch_next,
+                    branch_cursor_id,
+                    table_cursor_id,
+                    r.requires_table_cursor,
+                )?;
+            }
+            emit_multi_index_rowset_update(
                 program,
-                t_ctx,
-                table_references,
-                &r.post_filter_exprs,
+                is_intersection,
+                branch_idx,
+                rowid_reg,
+                rowset1_reg,
+                current_read_rowset,
+                current_write_rowset,
                 branch_next,
-                None,
-                table_cursor_id,
-                r.requires_table_cursor,
-            )?;
-        }
-        emit_multi_index_rowset_update(
-            program,
-            is_intersection,
-            branch_idx,
-            rowid_reg,
-            rowset1_reg,
-            current_read_rowset,
-            current_write_rowset,
-            branch_next,
-            found_in_prev_label,
-        );
-        matches
-    };
-
-    Scope::new(program).run(EndLoop(matches));
-    Scope::new(program).run(EndLoop(values));
-
-    Ok(())
+                found_in_prev_label,
+            );
+            Ok(())
+        }))
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

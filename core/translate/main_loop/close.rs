@@ -193,13 +193,18 @@ impl CloseLoop {
                     // (e.g. SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a).
                     // If the left join match flag has been set to 1, we jump to the next row on the outer table,
                     // i.e. continue to the next row of t1 in our example.
-                    let row_has_match = Scope::new(program).run(SkipWhenSet(lj_meta.matched));
-                    // The normal body must see a NULL right source for this unmatched left row.
-                    emit_null_row_for_source(program, table, table_cursor_id, index_cursor_id);
-                    // Re-enter the loop body at match-flag set so
-                    // post-join predicates are re-evaluated with right-table NULLs.
-                    Scope::new(program).run(Jump(lj_meta.row_matched));
-                    Scope::new(program).run(EndSkip(row_has_match));
+                    Scope::new(program).run(SkipWhenSet(lj_meta.matched).over(|cx| {
+                        // The normal body must see a NULL right source for this unmatched left row.
+                        emit_null_row_for_source(
+                            cx.seam_program(),
+                            table,
+                            table_cursor_id,
+                            index_cursor_id,
+                        );
+                        // Re-enter the loop body at match-flag set so
+                        // post-join predicates are re-evaluated with right-table NULLs.
+                        cx.run(Jump(lj_meta.row_matched));
+                    }));
                 }
             }
         }
@@ -883,104 +888,104 @@ pub(super) fn emit_autoindex(
     } = build;
     turso_assert!(index.ephemeral, "index must be ephemeral", { "index_name": &index.name });
     // Since this typically happens in an inner loop, we only build it once.
-    let build_once = Scope::new(program).run(SkipAfterFirstRun);
-    program.emit_insn(Insn::OpenAutoindex {
-        cursor_id: index_cursor_id,
-    });
-    // Rewind source table
-    let build_loop = Scope::new(program).run(DeclareLoop);
-    let build_loop = Scope::new(program).run(BeginLoop {
-        of: build_loop,
-        rows: Rows::Scan {
+    let build = |cx: &mut Scope<'_>| -> Result<bool> {
+        cx.seam_program().emit_insn(Insn::OpenAutoindex {
+            cursor_id: index_cursor_id,
+        });
+        // Rewind source table
+        let rows = Rows::Scan {
             cursor: OpenCursor::seam_from_cursor_id(table_cursor_id),
             direction: IterationDirection::Forwards,
             counted_as: Steps::Search,
-        },
-    })?;
-    if let Some(filter) = &index.where_clause {
-        // The table's planned operation reads from the new index. While that
-        // index is being built, expressions must read the source cursor.
-        program.set_table_cursor_override(table_ref_id, table_cursor_id);
-        let result = Scope::new(program).run(JumpUnless {
-            condition: filter,
-            tables: table_references,
-            resolver,
-            to: build_loop.next(),
-        });
-        program.clear_table_cursor_override(table_ref_id);
-        result?;
-    }
-    // Emit all columns from source table that are needed in the ephemeral index.
-    // Also reserve a register for the rowid if the source table has rowids.
-    let num_regs_to_reserve = index.columns.len() + table_has_rowid as usize;
-    let ephemeral_cols_start_reg = program.alloc_registers(num_regs_to_reserve);
-    for (i, col) in index.columns.iter().enumerate() {
-        let reg = ephemeral_cols_start_reg + i;
-        if let Some(columns) = table_columns {
-            if let Some(column_def) = columns.get(col.pos_in_table) {
-                if column_def.is_virtual_generated() {
-                    // Override the table cursor to the base table, because generated
-                    // columns may need to read from it to compute their expression.
-                    program.set_table_cursor_override(table_ref_id, table_cursor_id);
-                    let result = crate::translate::expr::emit_table_column(
-                        program,
-                        table_cursor_id,
-                        table_ref_id,
-                        table_references,
-                        column_def,
-                        col.pos_in_table,
-                        reg,
-                        resolver,
-                    );
-                    program.clear_table_cursor_override(table_ref_id);
-                    result?;
-                    continue;
-                }
+        };
+        cx.run(Loop::new(rows, |cx, build_loop| -> Result<bool> {
+            let program = cx.seam_program();
+            if let Some(filter) = &index.where_clause {
+                // The table's planned operation reads from the new index. While that
+                // index is being built, expressions must read the source cursor.
+                program.set_table_cursor_override(table_ref_id, table_cursor_id);
+                let result = Scope::new(program).run(JumpUnless {
+                    condition: filter,
+                    tables: table_references,
+                    resolver,
+                    to: build_loop.next(),
+                });
+                program.clear_table_cursor_override(table_ref_id);
+                result?;
             }
-        }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
-    }
-    if table_has_rowid {
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: ephemeral_cols_start_reg + index.columns.len(),
-        });
-    }
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(ephemeral_cols_start_reg),
-        count: to_u32(num_regs_to_reserve),
-        dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.clone()),
-        affinity_str: affinity_str.map(|s| (**s).clone()),
-    });
-    // Skip bloom filter for non-binary collations since it uses binary hashing.
-    // Also skip it when any seek key component comes from a NULL-matching `IS`:
-    // the probe treats a NULL key as "definitely absent", which would skip rows
-    // whose key IS NULL, so such a seek never probes — and then building the
-    // filter would be wasted work on every row.
-    let use_bloom_filter = index
-        .columns
-        .iter()
-        .take(num_seek_keys)
-        .all(|col| col.collation == CollationSeq::BINARY)
-        && seek_def.start.op.eq_only()
-        && (0..num_seek_keys).all(|i| !seek_def.is_null_matching_key_component(i));
-    if use_bloom_filter {
-        program.emit_insn(Insn::FilterAdd {
-            cursor_id: index_cursor_id,
-            key_reg: ephemeral_cols_start_reg,
-            num_keys: num_seek_keys,
-        });
-    }
-    program.emit_insn(Insn::IdxInsert {
-        cursor_id: index_cursor_id,
-        record_reg,
-        unpacked_start: Some(ephemeral_cols_start_reg),
-        unpacked_count: Some(num_regs_to_reserve as u32),
-        flags: IdxInsertFlags::new().use_seek(false),
-    });
-    Scope::new(program).run(EndLoop(build_loop));
-    Scope::new(program).run(EndSkip(build_once));
+            // Emit all columns from source table that are needed in the ephemeral index.
+            // Also reserve a register for the rowid if the source table has rowids.
+            let num_regs_to_reserve = index.columns.len() + table_has_rowid as usize;
+            let ephemeral_cols_start_reg = program.alloc_registers(num_regs_to_reserve);
+            for (i, col) in index.columns.iter().enumerate() {
+                let reg = ephemeral_cols_start_reg + i;
+                if let Some(columns) = table_columns {
+                    if let Some(column_def) = columns.get(col.pos_in_table) {
+                        if column_def.is_virtual_generated() {
+                            // Override the table cursor to the base table, because generated
+                            // columns may need to read from it to compute their expression.
+                            program.set_table_cursor_override(table_ref_id, table_cursor_id);
+                            let result = crate::translate::expr::emit_table_column(
+                                program,
+                                table_cursor_id,
+                                table_ref_id,
+                                table_references,
+                                column_def,
+                                col.pos_in_table,
+                                reg,
+                                resolver,
+                            );
+                            program.clear_table_cursor_override(table_ref_id);
+                            result?;
+                            continue;
+                        }
+                    }
+                }
+                emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+            }
+            if table_has_rowid {
+                program.emit_insn(Insn::RowId {
+                    cursor_id: table_cursor_id,
+                    dest: ephemeral_cols_start_reg + index.columns.len(),
+                });
+            }
+            let record_reg = program.alloc_register();
+            program.emit_insn(Insn::MakeRecord {
+                start_reg: to_u32(ephemeral_cols_start_reg),
+                count: to_u32(num_regs_to_reserve),
+                dest_reg: to_u32(record_reg),
+                index_name: Some(index.name.clone()),
+                affinity_str: affinity_str.map(|s| (**s).clone()),
+            });
+            // Skip bloom filter for non-binary collations since it uses binary hashing.
+            // Also skip it when any seek key component comes from a NULL-matching `IS`:
+            // the probe treats a NULL key as "definitely absent", which would skip rows
+            // whose key IS NULL, so such a seek never probes — and then building the
+            // filter would be wasted work on every row.
+            let use_bloom_filter = index
+                .columns
+                .iter()
+                .take(num_seek_keys)
+                .all(|col| col.collation == CollationSeq::BINARY)
+                && seek_def.start.op.eq_only()
+                && (0..num_seek_keys).all(|i| !seek_def.is_null_matching_key_component(i));
+            if use_bloom_filter {
+                program.emit_insn(Insn::FilterAdd {
+                    cursor_id: index_cursor_id,
+                    key_reg: ephemeral_cols_start_reg,
+                    num_keys: num_seek_keys,
+                });
+            }
+            program.emit_insn(Insn::IdxInsert {
+                cursor_id: index_cursor_id,
+                record_reg,
+                unpacked_start: Some(ephemeral_cols_start_reg),
+                unpacked_count: Some(num_regs_to_reserve as u32),
+                flags: IdxInsertFlags::new().use_seek(false),
+            });
+            Ok(use_bloom_filter)
+        }))
+    };
+    let use_bloom_filter = Scope::new(program).run(SkipAfterFirstRun.over(build))?;
     Ok(AutoIndexResult { use_bloom_filter })
 }

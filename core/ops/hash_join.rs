@@ -1,13 +1,13 @@
 //! Steps of a hash join.
 //!
-//! The pair [`BeginUnmatchedBuildRows`] and [`EndUnmatchedBuildRows`] is a
-//! loop over the rows of the build side that no probe row matched. A join
-//! that keeps those rows (FULL OUTER) runs it after the probe loop, and
-//! again for each partition of a grace hash join.
+//! [`BeginUnmatchedBuildRows`] with a body is a loop over the rows of the
+//! build side that no probe row matched. A join that keeps those rows (FULL
+//! OUTER) runs it after the probe loop, and again for each partition of a
+//! grace hash join.
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{target::Target, val::OpenCursor, Operation};
+use super::{target::Target, val::OpenCursor, Operation, Part};
 use crate::vdbe::{builder::ProgramBuilder, insn::Insn, BranchOffset};
 
 /// The build side of a hash join: its hash table, and the places that a
@@ -51,13 +51,23 @@ impl BuildSide {
 }
 
 /// A loop over the unmatched rows of a build side. The body of the loop is
-/// the code that the site emits from [`BeginUnmatchedBuildRows`] to
-/// [`EndUnmatchedBuildRows`].
-#[must_use = "EndUnmatchedBuildRows must end the loop"]
+/// the body that the site gives to [`BeginUnmatchedBuildRows`]. Its end
+/// goes to the next unmatched entry.
+#[must_use = "the loop must have a body"]
 pub struct UnmatchedBuildRows {
     build: BuildSide,
     loop_start: BranchOffset,
+    next_row: Target,
     done: BranchOffset,
+}
+
+impl UnmatchedBuildRows {
+    /// The place that ends the current row: the loop goes to the next
+    /// unmatched entry. The code that tests the conditions of a row jumps
+    /// here.
+    pub fn next_row(&self) -> Target {
+        self.next_row
+    }
 }
 
 /// Starts a loop over the rows of the build side that no probe row
@@ -82,6 +92,9 @@ impl Operation for BeginUnmatchedBuildRows {
         let build = self.build;
         let done = program.allocate_label();
         let loop_start = program.allocate_label();
+        let next_row = Target {
+            label: program.allocate_label(),
+        };
         program.emit_insn(Insn::NullRow {
             cursor_id: self.probe.cursor,
         });
@@ -103,30 +116,23 @@ impl Operation for BeginUnmatchedBuildRows {
         UnmatchedBuildRows {
             build,
             loop_start,
+            next_row,
             done,
         }
     }
 }
 
-/// Ends the loop of [`BeginUnmatchedBuildRows`]: goes to the next unmatched
-/// entry. This operation places `next_row`, the label that the body jumps
-/// to when it is done with a row. The site owns the label, because
-/// hand-written code that tests the conditions of the row jumps to it.
-pub struct EndUnmatchedBuildRows {
-    pub rows: UnmatchedBuildRows,
-    pub next_row: Target,
-}
-
-impl Operation for EndUnmatchedBuildRows {
-    type Output = ();
-
-    fn lower(self, program: &mut ProgramBuilder) {
+/// Ends the loop of [`BeginUnmatchedBuildRows`]: places
+/// [`UnmatchedBuildRows::next_row`] and goes to the next unmatched entry.
+impl Part for UnmatchedBuildRows {
+    fn close(self, program: &mut ProgramBuilder) {
         let UnmatchedBuildRows {
             build,
             loop_start,
+            next_row,
             done,
-        } = self.rows;
-        program.preassign_label_to_next_insn(self.next_row.label);
+        } = self;
+        program.preassign_label_to_next_insn(next_row.label);
         program.emit_insn(Insn::HashNextUnmatched {
             hash_table_id: build.hash_table,
             dest_reg: build.entry_rowid,

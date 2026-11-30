@@ -1,7 +1,7 @@
 use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ops::{
-    hash_join::{BeginUnmatchedBuildRows, BuildSide, EndUnmatchedBuildRows},
+    hash_join::{BeginUnmatchedBuildRows, BuildSide},
     OpenCursor, Scope, Target,
 };
 use crate::schema::GeneratedType;
@@ -275,199 +275,201 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
 
         let build_loop = Scope::new(planner.program).run(DeclareLoop);
         let skip_to_next = build_loop.next();
-        let build_once = Scope::new(planner.program).run(SkipAfterFirstRun);
+        let payload_info = Scope::new(planner.program).run(SkipAfterFirstRun.over(
+            |cx| -> Result<HashBuildPayloadInfo> {
+                let program = cx.seam_program();
+                if !config.uses_materialized_keys_and_payload {
+                    program.emit_insn(Insn::OpenRead {
+                        cursor_id: planner.hash_build_cursor_id,
+                        root_page: btree.root_page,
+                        db: build_table.namespace.database_id,
+                    });
+                }
+                let rows = BeginLoop {
+                    of: build_loop,
+                    rows: Rows::Scan {
+                        cursor: OpenCursor::seam_from_cursor_id(build_iter_cursor_id),
+                        direction: IterationDirection::Forwards,
+                        counted_as: Steps::Search,
+                    },
+                };
+                let payload_info = Scope::new(program).run(rows.try_over(|cx| {
+                    let program = cx.seam_program();
 
-        if !config.uses_materialized_keys_and_payload {
-            planner.program.emit_insn(Insn::OpenRead {
-                cursor_id: planner.hash_build_cursor_id,
-                root_page: btree.root_page,
-                db: build_table.namespace.database_id,
-            });
-        }
-
-        let build_loop = Scope::new(planner.program).run(BeginLoop {
-            of: build_loop,
-            rows: Rows::Scan {
-                cursor: OpenCursor::seam_from_cursor_id(build_iter_cursor_id),
-                direction: IterationDirection::Forwards,
-                counted_as: Steps::Search,
-            },
-        })?;
-
-        if !config.uses_materialized_keys_and_payload {
-            planner
-                .program
-                .set_table_cursor_override(build_table.internal_id, planner.hash_build_cursor_id);
-        }
-
-        if let (Some(rowid_reg), Some(input_cursor_id)) =
-            (build_rowid_reg, config.materialized_cursor_id)
-        {
-            planner
-                .program
-                .emit_column_or_rowid(input_cursor_id, 0, rowid_reg);
-            planner.program.emit_insn(Insn::SeekRowid {
-                cursor_id: planner.hash_build_cursor_id,
-                src_reg: rowid_reg,
-                target_pc: skip_to_next.seam_to_label(),
-            });
-        }
-
-        for cond_idx in build_prefilter_where_terms(
-            planner.predicates,
-            planner.table_references,
-            planner.non_from_clause_subqueries,
-            planner.hash_join_op,
-            config.uses_materialized_keys_and_payload,
-        )? {
-            let cond = &planner.predicates[cond_idx];
-            super::conditions::emit_where_term(
-                planner.program,
-                planner.table_references,
-                cond,
-                skip_to_next,
-                &planner.t_ctx.resolver,
-            )?;
-        }
-
-        if config.uses_materialized_keys_and_payload {
-            for idx in 0..num_keys {
-                planner.program.emit_column_or_rowid(
-                    key_source_cursor_id,
-                    idx,
-                    build_key_start_reg + idx,
-                );
-            }
-        } else {
-            for (idx, join_key) in planner.hash_join_op.join_keys.iter().enumerate() {
-                let build_expr = join_key.get_build_expr(planner.predicates);
-                translate_expr(
-                    planner.program,
-                    Some(planner.table_references),
-                    build_expr,
-                    build_key_start_reg + idx,
-                    &planner.t_ctx.resolver,
-                )?;
-            }
-        }
-
-        if let Some(count) = std::num::NonZeroUsize::new(num_keys) {
-            planner.program.emit_insn(Insn::Affinity {
-                start_reg: build_key_start_reg,
-                count,
-                affinities: config.key_affinities.clone(),
-            });
-        }
-
-        let num_payload = config.payload_columns.len();
-        let (payload_start_reg, mut payload_info) = if num_payload > 0 {
-            let payload_reg = planner.program.alloc_registers(num_payload);
-            for (i, col_idx) in config.payload_signature_columns.iter().enumerate() {
-                match build_table
-                    .columns()
-                    .get(col_idx)
-                    .map(|c| c.generated_type())
-                {
-                    Some(GeneratedType::Virtual { .. })
-                        if !config.uses_materialized_keys_and_payload =>
-                    {
-                        emit_table_column(
-                            planner.program,
-                            payload_source_cursor_id,
+                    if !config.uses_materialized_keys_and_payload {
+                        program.set_table_cursor_override(
                             build_table.internal_id,
+                            planner.hash_build_cursor_id,
+                        );
+                    }
+
+                    if let (Some(rowid_reg), Some(input_cursor_id)) =
+                        (build_rowid_reg, config.materialized_cursor_id)
+                    {
+                        program.emit_column_or_rowid(input_cursor_id, 0, rowid_reg);
+                        program.emit_insn(Insn::SeekRowid {
+                            cursor_id: planner.hash_build_cursor_id,
+                            src_reg: rowid_reg,
+                            target_pc: skip_to_next.seam_to_label(),
+                        });
+                    }
+
+                    for cond_idx in build_prefilter_where_terms(
+                        planner.predicates,
+                        planner.table_references,
+                        planner.non_from_clause_subqueries,
+                        planner.hash_join_op,
+                        config.uses_materialized_keys_and_payload,
+                    )? {
+                        let cond = &planner.predicates[cond_idx];
+                        super::conditions::emit_where_term(
+                            program,
                             planner.table_references,
-                            &build_table.columns()[col_idx],
-                            col_idx,
-                            payload_reg + i,
+                            cond,
+                            skip_to_next,
                             &planner.t_ctx.resolver,
                         )?;
                     }
-                    Some(_) if !config.uses_materialized_keys_and_payload => {
-                        emit_stored_column(
-                            planner.program,
-                            payload_source_cursor_id,
-                            col_idx,
-                            payload_reg + i,
-                            &planner.t_ctx.resolver,
-                        )?;
-                        let column = &build_table.columns()[col_idx];
-                        if planner
-                            .t_ctx
-                            .resolver
-                            .schema()
-                            .get_type_def(&column.ty_str, build_table.table.is_strict())
-                            .is_none()
-                        {
-                            maybe_apply_affinity(column.ty(), payload_reg + i, planner.program);
+
+                    if config.uses_materialized_keys_and_payload {
+                        for idx in 0..num_keys {
+                            program.emit_column_or_rowid(
+                                key_source_cursor_id,
+                                idx,
+                                build_key_start_reg + idx,
+                            );
+                        }
+                    } else {
+                        for (idx, join_key) in planner.hash_join_op.join_keys.iter().enumerate() {
+                            let build_expr = join_key.get_build_expr(planner.predicates);
+                            translate_expr(
+                                program,
+                                Some(planner.table_references),
+                                build_expr,
+                                build_key_start_reg + idx,
+                                &planner.t_ctx.resolver,
+                            )?;
                         }
                     }
-                    _ => planner.program.emit_column_or_rowid(
-                        payload_source_cursor_id,
-                        col_idx,
-                        payload_reg + i,
-                    ),
-                };
-            }
-            (
-                Some(payload_reg),
-                HashBuildPayloadInfo {
-                    payload_columns: config.payload_columns.clone(),
-                    key_affinities: config.key_affinities.clone(),
-                    use_bloom_filter: false,
-                    bloom_filter_cursor_id: config.bloom_filter_cursor_id,
-                    requires_build_table: !config.uses_materialized_keys_and_payload,
-                },
-            )
-        } else {
-            (
-                None,
-                HashBuildPayloadInfo {
-                    payload_columns: vec![],
-                    key_affinities: config.key_affinities.clone(),
-                    use_bloom_filter: false,
-                    bloom_filter_cursor_id: config.bloom_filter_cursor_id,
-                    requires_build_table: !config.uses_materialized_keys_and_payload,
-                },
-            )
-        };
 
-        if !config.uses_materialized_keys_and_payload {
-            planner
-                .program
-                .clear_table_cursor_override(build_table.internal_id);
-        }
+                    if let Some(count) = std::num::NonZeroUsize::new(num_keys) {
+                        program.emit_insn(Insn::Affinity {
+                            start_reg: build_key_start_reg,
+                            count,
+                            affinities: config.key_affinities.clone(),
+                        });
+                    }
 
-        planner.program.emit_insn(Insn::HashBuild {
-            data: Box::new(HashBuildData {
-                cursor_id: hash_build_rowid_cursor_id,
-                key_start_reg: build_key_start_reg,
-                num_keys,
-                hash_table_id: planner.hash_table_id,
-                mem_budget: planner.hash_join_op.mem_budget,
-                collations: config.collations,
-                payload_start_reg,
-                num_payload,
-                track_matched: planner.hash_join_op.join_type.keeps_unmatched_build_rows(),
-            }),
-        });
-        if config.use_bloom_filter {
-            planner.program.emit_insn(Insn::FilterAdd {
-                cursor_id: config.bloom_filter_cursor_id,
-                key_reg: build_key_start_reg,
-                num_keys,
-            });
-            payload_info.use_bloom_filter = true;
-        }
+                    let num_payload = config.payload_columns.len();
+                    let (payload_start_reg, mut payload_info) = if num_payload > 0 {
+                        let payload_reg = program.alloc_registers(num_payload);
+                        for (i, col_idx) in config.payload_signature_columns.iter().enumerate() {
+                            match build_table
+                                .columns()
+                                .get(col_idx)
+                                .map(|c| c.generated_type())
+                            {
+                                Some(GeneratedType::Virtual { .. })
+                                    if !config.uses_materialized_keys_and_payload =>
+                                {
+                                    emit_table_column(
+                                        program,
+                                        payload_source_cursor_id,
+                                        build_table.internal_id,
+                                        planner.table_references,
+                                        &build_table.columns()[col_idx],
+                                        col_idx,
+                                        payload_reg + i,
+                                        &planner.t_ctx.resolver,
+                                    )?;
+                                }
+                                Some(_) if !config.uses_materialized_keys_and_payload => {
+                                    emit_stored_column(
+                                        program,
+                                        payload_source_cursor_id,
+                                        col_idx,
+                                        payload_reg + i,
+                                        &planner.t_ctx.resolver,
+                                    )?;
+                                    let column = &build_table.columns()[col_idx];
+                                    if planner
+                                        .t_ctx
+                                        .resolver
+                                        .schema()
+                                        .get_type_def(&column.ty_str, build_table.table.is_strict())
+                                        .is_none()
+                                    {
+                                        maybe_apply_affinity(column.ty(), payload_reg + i, program);
+                                    }
+                                }
+                                _ => program.emit_column_or_rowid(
+                                    payload_source_cursor_id,
+                                    col_idx,
+                                    payload_reg + i,
+                                ),
+                            };
+                        }
+                        (
+                            Some(payload_reg),
+                            HashBuildPayloadInfo {
+                                payload_columns: config.payload_columns.clone(),
+                                key_affinities: config.key_affinities.clone(),
+                                use_bloom_filter: false,
+                                bloom_filter_cursor_id: config.bloom_filter_cursor_id,
+                                requires_build_table: !config.uses_materialized_keys_and_payload,
+                            },
+                        )
+                    } else {
+                        (
+                            None,
+                            HashBuildPayloadInfo {
+                                payload_columns: vec![],
+                                key_affinities: config.key_affinities.clone(),
+                                use_bloom_filter: false,
+                                bloom_filter_cursor_id: config.bloom_filter_cursor_id,
+                                requires_build_table: !config.uses_materialized_keys_and_payload,
+                            },
+                        )
+                    };
 
-        Scope::new(planner.program).run(EndLoop(build_loop));
-        planner.program.emit_insn(Insn::HashBuildFinalize {
-            hash_table_id: planner.hash_table_id,
-        });
-        planner
-            .program
-            .record_hash_build_signature(planner.hash_table_id, config.signature);
+                    if !config.uses_materialized_keys_and_payload {
+                        program.clear_table_cursor_override(build_table.internal_id);
+                    }
 
-        Scope::new(planner.program).run(EndSkip(build_once));
+                    program.emit_insn(Insn::HashBuild {
+                        data: Box::new(HashBuildData {
+                            cursor_id: hash_build_rowid_cursor_id,
+                            key_start_reg: build_key_start_reg,
+                            num_keys,
+                            hash_table_id: planner.hash_table_id,
+                            mem_budget: planner.hash_join_op.mem_budget,
+                            collations: config.collations,
+                            payload_start_reg,
+                            num_payload,
+                            track_matched: planner
+                                .hash_join_op
+                                .join_type
+                                .keeps_unmatched_build_rows(),
+                        }),
+                    });
+                    if config.use_bloom_filter {
+                        program.emit_insn(Insn::FilterAdd {
+                            cursor_id: config.bloom_filter_cursor_id,
+                            key_reg: build_key_start_reg,
+                            num_keys,
+                        });
+                        payload_info.use_bloom_filter = true;
+                    }
+
+                    Ok(payload_info)
+                }))?;
+                program.emit_insn(Insn::HashBuildFinalize {
+                    hash_table_id: planner.hash_table_id,
+                });
+                program.record_hash_build_signature(planner.hash_table_id, config.signature);
+                Ok(payload_info)
+            },
+        ))?;
         Ok(payload_info)
     }
 }
@@ -1097,9 +1099,7 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
     let payload_dest_reg = hash_ctx.payload_start_reg;
     let num_payload = hash_ctx.payload_columns.len();
     let build_table_cursor_id = hash_ctx.build_table_cursor_id;
-    // The code that tests the conditions of a row jumps to this label.
-    let label_next_unmatched = Scope::new(program).run(NewTarget);
-    let unmatched_rows = Scope::new(program).run(BeginUnmatchedBuildRows {
+    let unmatched_rows = BeginUnmatchedBuildRows {
         build: BuildSide::seam_from_hash_ctx(
             hash_table_reg,
             match_reg,
@@ -1108,24 +1108,20 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
             build_table_cursor_id,
         ),
         probe: OpenCursor::seam_from_cursor_id(probe_cursor_id),
-    });
-
-    emit_unmatched_row_conditions_and_loop(
-        program,
-        t_ctx,
-        plan,
-        hash_join_op.build_table_idx,
-        table_index,
-        hash_join_op.join_type,
-        label_next_unmatched,
-        hash_ctx.inner_loops,
-        payload_regs(payload_dest_reg, num_payload),
-    )?;
-
-    Scope::new(program).run(EndUnmatchedBuildRows {
-        rows: unmatched_rows,
-        next_row: label_next_unmatched,
-    });
+    };
+    Scope::new(program).run(unmatched_rows.with(|cx, unmatched_rows| {
+        emit_unmatched_row_conditions_and_loop(
+            cx.seam_program(),
+            t_ctx,
+            plan,
+            hash_join_op.build_table_idx,
+            table_index,
+            hash_join_op.join_type,
+            unmatched_rows.next_row(),
+            hash_ctx.inner_loops,
+            payload_regs(payload_dest_reg, num_payload),
+        )
+    }))?;
     Ok(())
 }
 
@@ -1324,8 +1320,7 @@ impl GraceHashLoop {
             if let Some(plan) = select_plan {
                 // The code that tests the conditions of a row jumps to
                 // this label.
-                let grace_next_unmatched = Scope::new(program).run(NewTarget);
-                let unmatched_rows = Scope::new(program).run(BeginUnmatchedBuildRows {
+                let unmatched_rows = BeginUnmatchedBuildRows {
                     build: BuildSide::seam_from_hash_ctx(
                         hash_table_reg,
                         match_reg,
@@ -1334,24 +1329,20 @@ impl GraceHashLoop {
                         hash_ctx.build_table_cursor_id,
                     ),
                     probe: OpenCursor::seam_from_cursor_id(probe_cursor_id),
-                });
-
-                emit_unmatched_row_conditions_and_loop(
-                    program,
-                    t_ctx,
-                    plan,
-                    hash_join_op.build_table_idx,
-                    table_index,
-                    hash_join_op.join_type,
-                    grace_next_unmatched,
-                    hash_ctx.inner_loops,
-                    payload_regs(payload_dest_reg, num_payload),
-                )?;
-
-                Scope::new(program).run(EndUnmatchedBuildRows {
-                    rows: unmatched_rows,
-                    next_row: grace_next_unmatched,
-                });
+                };
+                Scope::new(program).run(unmatched_rows.with(|cx, unmatched_rows| {
+                    emit_unmatched_row_conditions_and_loop(
+                        cx.seam_program(),
+                        t_ctx,
+                        plan,
+                        hash_join_op.build_table_idx,
+                        table_index,
+                        hash_join_op.join_type,
+                        unmatched_rows.next_row(),
+                        hash_ctx.inner_loops,
+                        payload_regs(payload_dest_reg, num_payload),
+                    )
+                }))?;
             }
         }
 

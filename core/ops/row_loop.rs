@@ -14,7 +14,7 @@ use super::{
     seek::{seek_first_row, SeekRows},
     target::Target,
     val::{OpenCursor, Val},
-    Operation,
+    Operation, Part, Scope,
 };
 use crate::{
     ast::Expr,
@@ -324,6 +324,45 @@ impl Operation for BeginLoop<'_, '_, '_> {
     }
 }
 
+/// A loop over `rows` with its body: [`DeclareLoop`], [`BeginLoop`], the
+/// body, and [`EndLoop`]. The body gets the loop, to leave the current row
+/// with a jump to [`RowLoop::next`] or the loop with a jump to
+/// [`RowLoop::end`]. A site whose earlier code jumps to the places of the
+/// loop declares it first and gives [`BeginLoop`] a body with
+/// [`TryOpens::try_with`](super::TryOpens::try_with).
+pub struct Loop<'a, 'r, 's, B> {
+    rows: Rows<'a, 'r, 's>,
+    body: B,
+}
+
+impl<'a, 'r, 's, B> Loop<'a, 'r, 's, B> {
+    pub fn new<R>(rows: Rows<'a, 'r, 's>, body: B) -> Self
+    where
+        B: FnOnce(&mut Scope<'_>, &RowLoop) -> Result<R>,
+    {
+        Self { rows, body }
+    }
+}
+
+impl<B, R> Operation for Loop<'_, '_, '_, B>
+where
+    B: FnOnce(&mut Scope<'_>, &RowLoop) -> Result<R>,
+{
+    type Output = Result<R>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<R> {
+        let of = DeclareLoop.lower(program);
+        let started = BeginLoop {
+            of,
+            rows: self.rows,
+        }
+        .lower(program)?;
+        let out = (self.body)(&mut Scope::new(program), &started)?;
+        EndLoop(started).lower(program);
+        Ok(out)
+    }
+}
+
 /// Ends the body of the loop of [`BeginLoop`]: goes to the next row and
 /// runs the body again, or continues after the loop when there is no more
 /// row. This operation places [`RowLoop::next`] and [`RowLoop::end`].
@@ -379,5 +418,11 @@ impl Operation for EndLoop {
             }
         }
         program.preassign_label_to_next_insn(end.label);
+    }
+}
+
+impl Part for RowLoop {
+    fn close(self, program: &mut ProgramBuilder) {
+        EndLoop(self).lower(program);
     }
 }
