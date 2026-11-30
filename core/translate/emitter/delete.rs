@@ -2,8 +2,9 @@ use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::TriggerEvent;
 use crate::namespace::NamespaceRef;
 use crate::ops::row_write::{
-    CursorRow, DeleteIndexEntry, EndGuard, FkStep, InIndex, IndexKey, IndexLookupForm, KeyOf,
-    NullKey, ParentLookup, RowSource, RowidOf, SeekForm, SeekRow, SkipUnlessMember, Target, Via,
+    CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, FireActions, FireFkActions,
+    FireTriggers, FkStep, ForeignKeysOnDelete, IndexKey, IndexLookupForm, KeyOf, NullKey, OnIgnore,
+    ParentLookup, PrepareActions, RowImage, RowidOf, SeekForm, SeekRow, Target, Via,
 };
 use crate::ops::{OpenCursor, Scope, Val};
 use crate::{
@@ -12,9 +13,8 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
-            emit_program_for_select, gencol::emit_row_from_cursor, get_triggers_including_temp,
-            has_triggers_including_temp, OperationMode, TriggerTime,
+            emit_cdc_autocommit_commit, emit_program_for_select, gencol::emit_row_from_cursor,
+            get_triggers_including_temp, has_triggers_including_temp, OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -22,20 +22,18 @@ use crate::{
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
             ReturningBufferCtx,
         },
-        fkeys::ForeignKeyActions,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
             DeletePlan, EvalAt, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Operation,
             ResultSetColumn, Search, TableReferences,
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
-        trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
         builder::{CursorKey, DmlRowForm, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
-    CaptureDataChangesExt, Connection,
+    Connection,
 };
 use tracing::{instrument, Level};
 
@@ -630,53 +628,11 @@ fn emit_delete_row_common(
     let internal_id = unsafe { (*table_reference).internal_id };
     let table_name = unsafe { &*table_reference }.table.get_name();
 
-    // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
-    // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let delete_namespace = unsafe { (*table_reference).namespace };
-        if let Some(table) = unsafe { &*table_reference }.btree() {
-            let prepared = if t_ctx
-                .resolver
-                .with_schema(delete_namespace.database_id, |s| {
-                    s.any_resolved_fks_referencing(delete_namespace.id, table_name)
-                }) {
-                ForeignKeyActions::prepare_fk_delete_actions(
-                    program,
-                    &mut t_ctx.resolver,
-                    table_name,
-                    main_table_cursor_id,
-                    rowid_reg,
-                    None,
-                    delete_namespace,
-                )?
-            } else {
-                ForeignKeyActions::default()
-            };
-            if t_ctx
-                .resolver
-                .with_schema(delete_namespace.database_id, |s| {
-                    s.has_child_fks(delete_namespace.id, table_name)
-                })
-            {
-                emit_fk_child_decrement_on_delete(
-                    program,
-                    &table,
-                    table_name,
-                    main_table_cursor_id,
-                    rowid_reg,
-                    delete_namespace,
-                    &t_ctx.resolver,
-                )?;
-            }
-            prepared
-        } else {
-            ForeignKeyActions::default()
-        }
-    } else {
-        ForeignKeyActions::default()
-    };
-
-    if unsafe { &*table_reference }.virtual_table().is_some() {
+    // The foreign key checks, the index entries and the CDC row come before
+    // the delete of the row. The CASCADE, SET NULL and SET DEFAULT actions
+    // are prepared there and run after RETURNING, below.
+    let delete_namespace = unsafe { (*table_reference).namespace };
+    let pending_fk_actions = if unsafe { &*table_reference }.virtual_table().is_some() {
         let conflict_action = 0u16;
         let cursor_id = virtual_table_cursor_id.unwrap_or(main_table_cursor_id);
 
@@ -686,9 +642,8 @@ fn emit_delete_row_common(
             start_reg: rowid_reg,
             conflict_action,
         });
+        None
     } else {
-        // Delete from all indexes before deleting from the main table.
-        let delete_namespace = unsafe { (*table_reference).namespace };
         let all_indices: Vec<_> = t_ctx
             .resolver
             .with_schema(delete_namespace.database_id, |s| {
@@ -708,76 +663,36 @@ fn emit_delete_row_common(
             .map(|index| {
                 (
                     index.clone(),
-                    program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone())),
+                    OpenCursor::seam_from_cursor_id(
+                        program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone())),
+                    ),
                 )
             })
             .collect::<Vec<_>>();
-
-        for (index, index_cursor_id) in indexes_to_delete {
-            let mut cx = Scope::new(program);
-            let member = cx.run(InIndex {
-                index: &index,
-                row: RowSource::Cursor(CursorRow {
-                    cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
-                    table_id: internal_id,
-                    tables: table_references,
-                }),
-                resolver: &t_ctx.resolver,
-            })?;
-            let guard = cx.run(SkipUnlessMember(member));
-            let key = cx.run(IndexKey {
-                index: &index,
-                of: KeyOf::Cursor {
-                    row: CursorRow {
-                        cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
-                        table_id: internal_id,
-                        tables: table_references,
-                    },
-                    rowid: RowidOf::Cursor,
-                },
-                resolver: &t_ctx.resolver,
-            })?;
-            cx.run(DeleteIndexEntry {
-                cursor: OpenCursor::seam_from_cursor_id(index_cursor_id),
-                key,
-            });
-            cx.run(EndGuard(guard));
-        }
-
-        // Emit update in the CDC table if necessary (before DELETE updated the table)
-        if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-            let cdc_has_before = program.capture_data_changes_info().has_before();
-            let before_record_reg = if cdc_has_before {
-                let table_reference = unsafe { &*table_reference };
-                Some(emit_cdc_full_record(
-                    program,
-                    &t_ctx.resolver,
-                    table_reference.table.columns(),
-                    main_table_cursor_id,
-                    rowid_reg,
-                )?)
-            } else {
-                None
-            };
-            emit_cdc_insns(
-                program,
-                &t_ctx.resolver,
-                OperationMode::DELETE,
-                cdc_cursor_id,
-                rowid_reg,
-                before_record_reg,
-                None,
-                None,
-                table_name,
-            )?;
-        }
-
-        program.emit_insn(Insn::Delete {
-            cursor_id: main_table_cursor_id,
-            table_name: table_name.to_string(),
-            is_part_of_update: false,
-        });
-    }
+        let btree_table = unsafe { &*table_reference }.btree();
+        Some(Scope::new(program).run(DeleteRow {
+            cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+            table_name,
+            columns: unsafe { &*table_reference }.table.columns(),
+            table_id: internal_id,
+            tables: table_references,
+            rowid: Val::seam_from_register(rowid_reg),
+            indexes: &indexes_to_delete,
+            entry_rowid: EntryRowid::FromCursor,
+            cdc: t_ctx.cdc_cursor_id.map(OpenCursor::seam_from_cursor_id),
+            counts: DeleteCounts::AsDelete,
+            foreign_keys: btree_table.as_deref().map(|table| ForeignKeysOnDelete {
+                connection,
+                namespace: delete_namespace,
+                table,
+                prepare: PrepareActions::IfReferenced,
+                replaced_by: None,
+                fire: FireActions::BySite,
+            }),
+            then_set: None,
+            resolver: &mut t_ctx.resolver,
+        })?)
+    };
 
     // Emit RETURNING after the row is deleted, but against the cached OLD row image.
     // This matches SQLite: target-table scans inside RETURNING see the post-delete table
@@ -829,17 +744,15 @@ fn emit_delete_row_common(
         )?;
     }
 
-    // Phase 2: After Delete - fire CASCADE/SetNull/SetDefault FK actions.
     // Per SQLite docs, the parent row must be deleted before FK cascade actions fire,
     // so triggers during cascade see the parent row as already deleted.
-    {
-        let delete_db_id = unsafe { (*table_reference).namespace.database_id };
-        prepared_fk_actions.fire_prepared_fk_delete_actions(
-            program,
-            &mut t_ctx.resolver,
+    if let Some(pending) = pending_fk_actions {
+        Scope::new(program).run(FireFkActions {
+            pending,
             connection,
-            delete_db_id,
-        )?;
+            database_id: delete_namespace.database_id,
+            resolver: &mut t_ctx.resolver,
+        })?;
     }
 
     Ok(())
@@ -862,13 +775,18 @@ fn emit_delete_insns_when_triggers_present(
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
+    // The handles of the write cursor, the rowid and the row label, for
+    // the operations of this function.
+    let table_cursor = OpenCursor::seam_from_cursor_id(main_table_cursor_id);
+    let rowid = Val::seam_from_register(rowid_reg);
+    let skip_not_found = Target::seam_from_label(skip_not_found_label);
 
     // Skip if row with rowid pulled from the rowset does not exist in the table.
     Scope::new(program).run(SeekRow {
-        cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
-        rowid: Val::seam_from_register(rowid_reg),
+        cursor: table_cursor,
+        rowid,
         form: SeekForm::NotExists,
-        if_missing: Target::seam_from_label(skip_not_found_label),
+        if_missing: skip_not_found,
     });
 
     let table_reference: *const JoinedTable = table_references.joined_tables().first().unwrap();
@@ -911,6 +829,14 @@ fn emit_delete_insns_when_triggers_present(
     };
 
     let cols_len = unsafe { &*table_reference }.columns().len();
+    // The row that the triggers see as OLD: the columns that were read
+    // above, and the rowid.
+    let old_row_of = |columns_start_reg: usize| {
+        RowImage::seam_from_registers(
+            (0..cols_len).map(|i| columns_start_reg + i).collect(),
+            rowid_reg,
+        )
+    };
 
     // Fire BEFORE DELETE triggers
     if let Some(btree_table) = unsafe { &*table_reference }.btree() {
@@ -926,43 +852,34 @@ fn emit_delete_insns_when_triggers_present(
         if !relevant_triggers.is_empty() {
             let columns_start_reg = columns_start_reg
                 .expect("columns_start_reg must be provided when there are triggers or RETURNING");
-            let old_registers = (0..cols_len)
-                .map(|i| columns_start_reg + i)
-                .chain(std::iter::once(rowid_reg))
-                .collect::<Vec<_>>();
+            let old_row = old_row_of(columns_start_reg);
             // A DELETE always fires its triggers with the default conflict
             // resolution, never the enclosing statement's OR clause: SQLite
             // codes row-delete triggers with OE_Default (delete.c). So a plain
             // INSERT inside such a trigger aborts on a constraint violation
             // even when an outer UPDATE/INSERT OR REPLACE is what ultimately
             // fired this DELETE.
-            let trigger_ctx = TriggerContext::new(
-                btree_table,
-                None, // No NEW for DELETE
-                DmlRowForm::Stored,
-                Some(old_registers),
-            );
-
-            for trigger in relevant_triggers {
-                fire_trigger(
-                    program,
-                    &mut t_ctx.resolver,
-                    trigger,
-                    &trigger_ctx,
-                    connection,
-                    namespace,
-                    skip_not_found_label,
-                )?;
-            }
+            Scope::new(program).run(FireTriggers {
+                triggers: relevant_triggers,
+                table: &btree_table,
+                new: None, // No NEW for DELETE
+                new_form: DmlRowForm::Stored,
+                old: Some(old_row),
+                override_conflict: None,
+                on_ignore: OnIgnore::JumpTo(skip_not_found),
+                connection,
+                namespace,
+                resolver: &mut t_ctx.resolver,
+            })?;
         }
     }
 
     // BEFORE DELETE Triggers may have altered the btree so we need to seek again.
     Scope::new(program).run(SeekRow {
-        cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
-        rowid: Val::seam_from_register(rowid_reg),
+        cursor: table_cursor,
+        rowid,
         form: SeekForm::NotExists,
-        if_missing: Target::seam_from_label(skip_not_found_label),
+        if_missing: skip_not_found,
     });
 
     emit_delete_row_common(
@@ -995,31 +912,22 @@ fn emit_delete_insns_when_triggers_present(
         if !relevant_triggers.is_empty() {
             let columns_start_reg = columns_start_reg
                 .expect("columns_start_reg must be provided when there are triggers or RETURNING");
-            let old_registers = (0..cols_len)
-                .map(|i| columns_start_reg + i)
-                .chain(std::iter::once(rowid_reg))
-                .collect::<Vec<_>>();
+            let old_row = old_row_of(columns_start_reg);
             // A DELETE always fires its triggers with the default conflict
             // resolution, never the enclosing statement's OR clause (see the
             // BEFORE-trigger case above and SQLite's delete.c).
-            let trigger_ctx_after = TriggerContext::new(
-                btree_table,
-                None, // No NEW for DELETE
-                DmlRowForm::Stored,
-                Some(old_registers),
-            );
-
-            for trigger in relevant_triggers {
-                fire_trigger(
-                    program,
-                    &mut t_ctx.resolver,
-                    trigger,
-                    &trigger_ctx_after,
-                    connection,
-                    namespace,
-                    skip_not_found_label,
-                )?;
-            }
+            Scope::new(program).run(FireTriggers {
+                triggers: relevant_triggers,
+                table: &btree_table,
+                new: None, // No NEW for DELETE
+                new_form: DmlRowForm::Stored,
+                old: Some(old_row),
+                override_conflict: None,
+                on_ignore: OnIgnore::JumpTo(skip_not_found),
+                connection,
+                namespace,
+                resolver: &mut t_ctx.resolver,
+            })?;
         }
     }
 

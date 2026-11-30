@@ -1386,7 +1386,7 @@ pub fn emit_cdc_patch_record(
     }
 }
 
-pub(super) fn emit_make_record<'a>(
+pub(crate) fn emit_make_record<'a>(
     program: &mut ProgramBuilder,
     cols: impl IntoIterator<Item = &'a Column>,
     start_reg: usize,

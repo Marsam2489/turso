@@ -1,5 +1,6 @@
 use crate::alloc::{vec, Arc, TursoIteratorExt, Vec};
 use crate::namespace::NamespaceId;
+use crate::ops::{EmitRow, Scope, Val, Value};
 use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
@@ -119,8 +120,10 @@ fn emit_check_of_child(
         })
         .try_collect()?;
 
-    let result_base = program.alloc_registers(4);
+    // Each row of the result goes through the same registers.
+    let result_row = Scope::new(program).declare_row(4);
     let rowid_reg = program.alloc_register();
+    let child_rowid = Val::seam_from_register(rowid_reg);
     let loop_end = program.allocate_label();
     let loop_start = program.allocate_label();
     program.emit_insn(Insn::Rewind {
@@ -199,15 +202,15 @@ fn emit_check_of_child(
             }
         }
 
-        program.emit_string8(child.table.name.clone(), result_base);
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: result_base + 1,
-            extra_amount: 0,
-        });
-        program.emit_string8(item.parent_table.clone(), result_base + 2);
-        program.emit_int(item.fkid as i64, result_base + 3);
-        program.emit_result_row(result_base, 4);
+        Scope::new(program).run(EmitRow::into(
+            result_row,
+            [
+                Value::Text(child.table.name.clone()),
+                Value::Of(child_rowid),
+                Value::Text(item.parent_table.clone()),
+                Value::Int(item.fkid as i64),
+            ],
+        ));
         program.preassign_label_to_next_insn(next_fk);
     }
 

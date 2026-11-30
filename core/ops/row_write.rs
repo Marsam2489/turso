@@ -28,7 +28,14 @@
 //!   delete of the other row, and ends it with [`EndConflict`];
 //! - [`SeekRow`], which puts the table cursor on a row again;
 //! - [`ParentLookup`] and [`ChildrenWithKey`], the two lookups of a foreign
-//!   key check, with [`FkStep`] for what a lookup does with its result.
+//!   key check, with [`FkStep`] for what a lookup does with its result;
+//! - [`DeleteRow`], which deletes a row with its index entries, and
+//!   [`FireFkActions`] for the foreign key actions that DELETE runs later;
+//! - [`CdcBeforeImage`], [`CdcAfterImage`] and [`CdcRow`], for the rows of
+//!   the CDC table;
+//! - [`FireTriggers`], which runs the programs of the triggers of a row;
+//! - [`RowRecord`] and [`WriteRow`], which make the table record of the new
+//!   row and write it.
 
 use super::{
     val::{OpenCursor, Val, Vals},
@@ -36,30 +43,40 @@ use super::{
 };
 use crate::ast::ResolveType;
 use crate::ast::TableInternalId;
+use crate::namespace::NamespaceRef;
 use crate::{
     error::{
         SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY,
     },
-    schema::{BTreeTable, Column, ForeignKey, Index, ResolvedFkRef, EXPR_INDEX_SENTINEL},
+    schema::{
+        BTreeTable, Column, ColumnLayout, ForeignKey, Index, ResolvedFkRef, Table, Trigger,
+        EXPR_INDEX_SENTINEL,
+    },
     translate::{
         collate::CollationSeq,
         emitter::{
-            emit_columns_and_dependencies, emit_index_column_value_old_image,
-            emit_partial_index_where_old_image, Resolver,
+            delete::emit_fk_child_decrement_on_delete, emit_cdc_full_record, emit_cdc_insns,
+            emit_cdc_patch_record, emit_columns_and_dependencies,
+            emit_index_column_value_old_image, emit_make_record,
+            emit_partial_index_where_old_image, OperationMode, Resolver, UpdateRowSource,
         },
         expr::{emit_constraint_values_decode, emit_dml_expr_index_value, emit_stored_column},
-        fkeys::{build_index_affinity_string, open_read_index, open_read_table},
+        fkeys::{
+            build_index_affinity_string, open_read_index, open_read_table, ForeignKeyActions,
+            PreparedFkDeleteAction,
+        },
         insert::format_unique_violation_desc,
         plan::TableReferences,
+        trigger_exec::{fire_trigger, TriggerContext},
     },
     turso_assert_eq,
     vdbe::{
         affinity::Affinity,
-        builder::ProgramBuilder,
-        insn::{to_u32, CmpInsFlags, ConstraintInfo, IdxInsertFlags, Insn},
+        builder::{DmlRowForm, ProgramBuilder},
+        insn::{to_u32, CmpInsFlags, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn},
         BranchOffset,
     },
-    LimboError, Result, SQLITE_ERROR,
+    CaptureDataChangesExt, Connection, LimboError, Result, SQLITE_ERROR,
 };
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -943,6 +960,32 @@ impl Operation for SeekRow {
     }
 }
 
+/// The start of a part of the program that runs only when the table of
+/// `cursor` has a row with the rowid `rowid`. The cursor is on that row in
+/// the part. [`EndGuard`] ends the part.
+///
+/// The lowering emits `SeekRowid`. Sites: the REPLACE delete of UPDATE for a
+/// unique index, where an earlier delete of the same statement can have
+/// removed the other row.
+pub struct SkipUnlessRow {
+    pub cursor: OpenCursor,
+    pub rowid: Val,
+}
+
+impl Operation for SkipUnlessRow {
+    type Output = Guard;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Guard {
+        let skip = program.allocate_label();
+        program.emit_insn(Insn::SeekRowid {
+            cursor_id: self.cursor.cursor,
+            src_reg: self.rowid.reg,
+            target_pc: skip,
+        });
+        Guard { skip: Some(skip) }
+    }
+}
+
 /// What a foreign key check does when it finds a violation, or a row that
 /// repairs one. It is an operation too, for a site that knows the result
 /// without a lookup.
@@ -1276,6 +1319,636 @@ impl Operation for ChildrenWithKey<'_> {
         }
         program.preassign_label_to_next_insn(end);
         Ok(())
+    }
+}
+
+/// Reads the rowid of the row that `0` is on into a new register.
+///
+/// Sites: UPDATE, for the CDC row of an update that changes the rowid: the
+/// CDC row names the rowid of before, and the register of the old rowid is
+/// not safe to read after the write.
+pub struct RowidOfCursor(pub OpenCursor);
+
+impl Operation for RowidOfCursor {
+    type Output = Val;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Val {
+        let reg = program.alloc_register();
+        program.emit_insn(Insn::RowId {
+            cursor_id: self.0.cursor,
+            dest: reg,
+        });
+        Val { reg }
+    }
+}
+
+/// Makes a record of the values `0`, in a new register. The record has no
+/// affinity and belongs to no index.
+///
+/// Sites: UPDATE, for the record of the changed columns of a CDC row.
+pub struct PlainRecord(pub Vals);
+
+impl Operation for PlainRecord {
+    type Output = Val;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Val {
+        let reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(self.0.start),
+            count: to_u32(self.0.count),
+            dest_reg: to_u32(reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        Val { reg }
+    }
+}
+
+/// Reads the record of the row that the table cursor is on, for the CDC row
+/// of a change. Gives `None`, and emits nothing, when the capture mode keeps
+/// no image of the row before a change.
+///
+/// The site runs this before the instruction that changes or deletes the
+/// row. The CDC row itself is written later, with [`CdcRow`].
+pub struct CdcBeforeImage<'a> {
+    pub cursor: OpenCursor,
+    pub columns: &'a [Column],
+    pub rowid: Val,
+    pub resolver: &'a Resolver<'a>,
+}
+
+impl Operation for CdcBeforeImage<'_> {
+    type Output = Result<Option<Val>>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<Option<Val>> {
+        if !program.capture_data_changes_info().has_before() {
+            return Ok(None);
+        }
+        let reg = emit_cdc_full_record(
+            program,
+            self.resolver,
+            self.columns,
+            self.cursor.cursor,
+            self.rowid.reg,
+        )?;
+        Ok(Some(Val { reg }))
+    }
+}
+
+/// Makes the record of a row that the statement wrote, for the CDC row of
+/// the change. Gives `None`, and emits nothing, when the capture mode keeps
+/// no image of the row after a change.
+///
+/// The lowering copies `rowid` into the register of the rowid alias column
+/// of the row, if the table has one. So the site runs this after it made
+/// and wrote the table record.
+pub struct CdcAfterImage<'a> {
+    pub table: &'a Table,
+    /// The first register of the new row.
+    pub first_column: Val,
+    /// The table record of the new row. It is the image when the table has
+    /// no rowid alias column.
+    pub record: Val,
+    pub rowid: Val,
+    pub layout: &'a ColumnLayout,
+}
+
+impl Operation for CdcAfterImage<'_> {
+    type Output = Option<Val>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Option<Val> {
+        if !program.capture_data_changes_info().has_after() {
+            return None;
+        }
+        let reg = emit_cdc_patch_record(
+            program,
+            self.table,
+            self.first_column.reg,
+            self.record.reg,
+            self.rowid.reg,
+            self.layout,
+        );
+        Some(Val { reg })
+    }
+}
+
+/// The change that a CDC row describes, with the images that it carries.
+pub enum CdcChange {
+    /// A new row. Sites: INSERT, and the second row of an UPDATE that
+    /// changes the rowid.
+    Insert { rowid: Val, after: Option<Val> },
+    /// A row that is gone. Sites: DELETE, a REPLACE delete, and the first
+    /// row of an UPDATE that changes the rowid.
+    Delete { rowid: Val, before: Option<Val> },
+    /// A row that changed and kept its rowid. `updates` is the record of
+    /// the changed columns, when the capture mode keeps it. Only UPDATE
+    /// gives it. The DO UPDATE of an UPSERT gives `None`.
+    Update {
+        rowid: Val,
+        before: Option<Val>,
+        after: Option<Val>,
+        updates: Option<Val>,
+        source: UpdateRowSource,
+    },
+}
+
+/// Writes one row into the CDC table of the connection.
+pub struct CdcRow<'a> {
+    /// The cursor of the CDC table.
+    pub cdc: OpenCursor,
+    pub change: CdcChange,
+    pub table_name: &'a str,
+    pub resolver: &'a Resolver<'a>,
+}
+
+impl Operation for CdcRow<'_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let reg = |value: Option<Val>| value.map(|value| value.reg);
+        let (mode, rowid, before, after, updates) = match self.change {
+            CdcChange::Insert { rowid, after } => {
+                (OperationMode::INSERT, rowid, None, reg(after), None)
+            }
+            CdcChange::Delete { rowid, before } => {
+                (OperationMode::DELETE, rowid, reg(before), None, None)
+            }
+            CdcChange::Update {
+                rowid,
+                before,
+                after,
+                updates,
+                source,
+            } => (
+                OperationMode::UPDATE(source),
+                rowid,
+                reg(before),
+                reg(after),
+                reg(updates),
+            ),
+        };
+        emit_cdc_insns(
+            program,
+            self.resolver,
+            mode,
+            self.cdc.cursor,
+            rowid.reg,
+            before,
+            after,
+            updates,
+            self.table_name,
+        )
+    }
+}
+
+/// Where the lowering of [`DeleteRow`] takes the rowid of the index keys.
+#[derive(Debug, Clone, Copy)]
+pub enum EntryRowid {
+    /// It reads the rowid from the table cursor. Sites: DELETE.
+    FromCursor,
+    /// It copies the rowid of the operation. Sites: the REPLACE deletes of
+    /// INSERT and UPDATE.
+    Known,
+}
+
+/// How the delete of [`DeleteRow`] counts.
+#[derive(Debug, Clone, Copy)]
+pub enum DeleteCounts {
+    /// As a deleted row. Sites: DELETE.
+    AsDelete,
+    /// As a part of the statement that replaces the row: the statement
+    /// counts its own row, not this one. Sites: the REPLACE deletes of
+    /// INSERT and UPDATE.
+    AsPartOfUpdate,
+}
+
+/// Whether [`DeleteRow`] prepares the actions of the foreign keys that name
+/// the table.
+#[derive(Debug, Clone, Copy)]
+pub enum PrepareActions {
+    /// Always. Sites: the REPLACE delete of INSERT.
+    Always,
+    /// Only when the schema has a foreign key that names the table. Sites:
+    /// DELETE, the REPLACE delete of UPDATE.
+    IfReferenced,
+}
+
+/// When the actions of the foreign keys (CASCADE, SET NULL, SET DEFAULT)
+/// run.
+#[derive(Debug, Clone, Copy)]
+pub enum FireActions {
+    /// Right after the delete of the row. Sites: the REPLACE deletes.
+    AfterDelete,
+    /// The site runs them with [`FireFkActions`]. Sites: DELETE, which
+    /// gives the RETURNING row between the delete and the actions.
+    BySite,
+}
+
+/// What [`DeleteRow`] does for the foreign keys of the table.
+pub struct ForeignKeysOnDelete<'a> {
+    pub connection: &'a Arc<Connection>,
+    pub namespace: NamespaceRef,
+    pub table: &'a BTreeTable,
+    pub prepare: PrepareActions,
+    /// The first register and the rowid of the row that replaces the
+    /// deleted row. With it, a NO ACTION check is skipped when the new row
+    /// has the same parent key. Sites: the REPLACE delete of UPDATE.
+    pub replaced_by: Option<(Val, Val)>,
+    pub fire: FireActions,
+}
+
+/// The foreign key actions that a [`DeleteRow`] with [`FireActions::BySite`]
+/// prepared. It is empty for each other [`DeleteRow`].
+#[must_use = "FireFkActions must run the prepared actions"]
+pub struct PendingFkActions(ForeignKeyActions<PreparedFkDeleteAction>);
+
+/// Deletes the row that the table cursor `cursor` is on, with its entry in
+/// each index of `indexes`.
+///
+/// The order is the order of SQLite: the checks and the counters of the
+/// foreign keys, the index entries in the order of `indexes`, the CDC row,
+/// the row itself, and then the actions of the foreign keys.
+pub struct DeleteRow<'a, 'r, 's> {
+    pub cursor: OpenCursor,
+    pub table_name: &'a str,
+    pub columns: &'a [Column],
+    /// The id of the table in `tables`.
+    pub table_id: TableInternalId,
+    pub tables: &'a mut TableReferences,
+    /// The rowid of the row.
+    pub rowid: Val,
+    /// Each index that has an entry of the row, with its cursor. DELETE
+    /// leaves out the index that it iterates, and deletes that entry
+    /// itself, after the row.
+    pub indexes: &'a [(Arc<Index>, OpenCursor)],
+    pub entry_rowid: EntryRowid,
+    /// The cursor of the CDC table, when the connection captures changes
+    /// of this table.
+    pub cdc: Option<OpenCursor>,
+    pub counts: DeleteCounts,
+    /// `None` for a table that is not a B-tree table.
+    pub foreign_keys: Option<ForeignKeysOnDelete<'a>>,
+    /// A flag that the lowering sets to 1 after the delete and the foreign
+    /// key actions. Sites: the REPLACE deletes, for the second uniqueness
+    /// check that a statement runs when a REPLACE delete ran.
+    pub then_set: Option<Val>,
+    pub resolver: &'r mut Resolver<'s>,
+}
+
+impl Operation for DeleteRow<'_, '_, '_> {
+    type Output = Result<PendingFkActions>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<PendingFkActions> {
+        let foreign_keys = self
+            .foreign_keys
+            .filter(|foreign_keys| foreign_keys.connection.foreign_keys_enabled());
+        let prepared = match &foreign_keys {
+            None => ForeignKeyActions::default(),
+            Some(foreign_keys) => {
+                let namespace = foreign_keys.namespace;
+                let referenced = match foreign_keys.prepare {
+                    PrepareActions::Always => true,
+                    PrepareActions::IfReferenced => {
+                        self.resolver.with_schema(namespace.database_id, |schema| {
+                            schema.any_resolved_fks_referencing(namespace.id, self.table_name)
+                        })
+                    }
+                };
+                let prepared = if referenced {
+                    ForeignKeyActions::prepare_fk_delete_actions(
+                        program,
+                        self.resolver,
+                        self.table_name,
+                        self.cursor.cursor,
+                        self.rowid.reg,
+                        foreign_keys
+                            .replaced_by
+                            .map(|(first_column, rowid)| (first_column.reg, rowid.reg)),
+                        namespace,
+                    )?
+                } else {
+                    ForeignKeyActions::default()
+                };
+                if self.resolver.with_schema(namespace.database_id, |schema| {
+                    schema.has_child_fks(namespace.id, self.table_name)
+                }) {
+                    emit_fk_child_decrement_on_delete(
+                        program,
+                        foreign_keys.table,
+                        self.table_name,
+                        self.cursor.cursor,
+                        self.rowid.reg,
+                        namespace,
+                        self.resolver,
+                    )?;
+                }
+                prepared
+            }
+        };
+
+        for (index, index_cursor) in self.indexes {
+            let member = InIndex {
+                index,
+                row: RowSource::Cursor(CursorRow {
+                    cursor: self.cursor,
+                    table_id: self.table_id,
+                    tables: &mut *self.tables,
+                }),
+                resolver: &*self.resolver,
+            }
+            .lower(program)?;
+            let guard = SkipUnlessMember(member).lower(program);
+            let key = IndexKey {
+                index,
+                of: KeyOf::Cursor {
+                    row: CursorRow {
+                        cursor: self.cursor,
+                        table_id: self.table_id,
+                        tables: &mut *self.tables,
+                    },
+                    rowid: match self.entry_rowid {
+                        EntryRowid::FromCursor => RowidOf::Cursor,
+                        EntryRowid::Known => RowidOf::Known(self.rowid),
+                    },
+                },
+                resolver: &*self.resolver,
+            }
+            .lower(program)?;
+            DeleteIndexEntry {
+                cursor: *index_cursor,
+                key,
+            }
+            .lower(program);
+            EndGuard(guard).lower(program);
+        }
+
+        // The CDC row needs the row as it is before the delete.
+        if let Some(cdc) = self.cdc {
+            let before = CdcBeforeImage {
+                cursor: self.cursor,
+                columns: self.columns,
+                rowid: self.rowid,
+                resolver: &*self.resolver,
+            }
+            .lower(program)?;
+            CdcRow {
+                cdc,
+                change: CdcChange::Delete {
+                    rowid: self.rowid,
+                    before,
+                },
+                table_name: self.table_name,
+                resolver: &*self.resolver,
+            }
+            .lower(program)?;
+        }
+
+        program.emit_insn(Insn::Delete {
+            cursor_id: self.cursor.cursor,
+            table_name: self.table_name.to_string(),
+            is_part_of_update: matches!(self.counts, DeleteCounts::AsPartOfUpdate),
+        });
+
+        let pending = match &foreign_keys {
+            Some(foreign_keys) if matches!(foreign_keys.fire, FireActions::AfterDelete) => {
+                prepared.fire_prepared_fk_delete_actions(
+                    program,
+                    self.resolver,
+                    foreign_keys.connection,
+                    foreign_keys.namespace.database_id,
+                )?;
+                ForeignKeyActions::default()
+            }
+            _ => prepared,
+        };
+        if let Some(flag) = self.then_set {
+            program.emit_insn(Insn::Integer {
+                value: 1,
+                dest: flag.reg,
+            });
+        }
+        Ok(PendingFkActions(pending))
+    }
+}
+
+/// Runs the foreign key actions that a [`DeleteRow`] prepared. The parent
+/// row is deleted at this point, so a trigger that an action fires does not
+/// see it.
+pub struct FireFkActions<'a, 'r, 's> {
+    pub pending: PendingFkActions,
+    pub connection: &'a Arc<Connection>,
+    pub database_id: usize,
+    pub resolver: &'r mut Resolver<'s>,
+}
+
+impl Operation for FireFkActions<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        self.pending.0.fire_prepared_fk_delete_actions(
+            program,
+            self.resolver,
+            self.connection,
+            self.database_id,
+        )
+    }
+}
+
+/// Where the program of a trigger goes when its body runs RAISE(IGNORE).
+pub enum OnIgnore {
+    /// To a place of the statement that leaves the row. Sites: each BEFORE
+    /// trigger, and the AFTER triggers of DELETE.
+    JumpTo(Target),
+    /// To the end of the triggers of this operation: the rest of the work
+    /// for the row still runs. Sites: the AFTER triggers of INSERT, UPDATE
+    /// and the DO UPDATE of an UPSERT.
+    EndTriggers,
+}
+
+/// Runs the programs of `triggers` for one row, in their order.
+///
+/// `new` and `old` are the rows that the trigger bodies see as NEW and OLD.
+/// The lowering decodes the values of custom types for the bodies, in new
+/// registers. The registers of the rows stay in use while a program runs.
+pub struct FireTriggers<'a, 'r, 's> {
+    pub triggers: Vec<Arc<Trigger>>,
+    pub table: &'a Arc<BTreeTable>,
+    pub new: Option<RowImage>,
+    /// Which values of `new` are stored values, which the lowering decodes.
+    /// The values of `old` are always stored values.
+    pub new_form: DmlRowForm,
+    pub old: Option<RowImage>,
+    /// `Some` gives the statements of the trigger bodies this conflict
+    /// mode in place of their own. The site decides it: INSERT and UPDATE
+    /// give the mode of the statement, the DO UPDATE of an UPSERT gives
+    /// ABORT, DELETE gives `None`.
+    pub override_conflict: Option<ResolveType>,
+    pub on_ignore: OnIgnore,
+    pub connection: &'a Arc<Connection>,
+    pub namespace: NamespaceRef,
+    pub resolver: &'r mut Resolver<'s>,
+}
+
+impl Operation for FireTriggers<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let registers = |row: RowImage| {
+            let mut registers = row.columns;
+            registers.push(row.rowid);
+            registers
+        };
+        let context = TriggerContext::new(
+            self.table.clone(),
+            self.new.map(registers),
+            self.new_form,
+            self.old.map(registers),
+        );
+        let context = match self.override_conflict {
+            Some(mode) => context.with_override_conflict(mode),
+            None => context,
+        };
+        let (ignore_target, end) = match self.on_ignore {
+            OnIgnore::JumpTo(target) => (target.label, None),
+            OnIgnore::EndTriggers => {
+                let end = program.allocate_label();
+                (end, Some(end))
+            }
+        };
+        for trigger in self.triggers {
+            fire_trigger(
+                program,
+                self.resolver,
+                trigger,
+                &context,
+                self.connection,
+                self.namespace,
+                ignore_target,
+            )?;
+        }
+        if let Some(end) = end {
+            program.preassign_label_to_next_insn(end);
+        }
+        Ok(())
+    }
+}
+
+/// Makes the table record of a row: the values of the columns that the
+/// table stores, with the affinities of the columns. A virtual generated
+/// column has no place in the record.
+///
+/// The statements do not write the record right away. INSERT checks the
+/// foreign keys and writes the index entries first. UPDATE seeks the row
+/// again and reads the CDC image first. So the write is [`WriteRow`].
+pub struct RowRecord<'a, C: IntoIterator<Item = &'a Column>> {
+    /// The columns of the row, in the order of its registers.
+    pub columns: C,
+    /// The first register of the row.
+    pub first_column: Val,
+    pub place: RecordPlace,
+}
+
+impl<'a, C: IntoIterator<Item = &'a Column>> Operation for RowRecord<'a, C> {
+    type Output = Val;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Val {
+        let reg = match self.place {
+            RecordPlace::New => program.alloc_register(),
+            RecordPlace::Declared(record) => record.reg,
+        };
+        emit_make_record(program, self.columns, self.first_column.reg, reg);
+        Val { reg }
+    }
+}
+
+/// What [`WriteRow`] does with the row that the new record replaces.
+pub enum OldRow<'a> {
+    /// The table has no such row: the write is an insert, and its rowid
+    /// becomes the last inserted rowid. With `cursor_moved`, the write
+    /// seeks first, because a REPLACE delete can have moved the cursor.
+    /// Sites: INSERT.
+    None { cursor_moved: bool },
+    /// The old row has the same rowid and the cursor is on it. The write
+    /// overwrites it. Sites: UPDATE and the DO UPDATE of an UPSERT, when
+    /// the rowid does not change.
+    Overwrite,
+    /// As [`OldRow::Overwrite`], but the lowering deletes the old row first.
+    /// MVCC needs the two steps to make a new version of the row. Sites:
+    /// UPDATE on an MVCC database. The DO UPDATE of an UPSERT does not do
+    /// this.
+    DeleteFirst { table_name: &'a str },
+    /// The rowid changes, or the cursor is not known to be on the old row:
+    /// the lowering deletes the old row, and the write seeks the new
+    /// rowid. Sites: UPDATE, the DO UPDATE of an UPSERT.
+    Move { table_name: &'a str },
+}
+
+/// What the lowering of [`WriteRow`] does to the table cursor before the
+/// write.
+pub enum BeforeWrite {
+    Nothing,
+    /// It finishes a seek of the table cursor that an index scan deferred.
+    /// Sites: UPDATE, when it iterates an index and read no column from the
+    /// table for the new record.
+    FinishDeferredSeek,
+}
+
+/// Writes the record `record` as the row with the rowid `rowid` of the
+/// table of `cursor`.
+pub struct WriteRow<'a> {
+    pub cursor: OpenCursor,
+    pub rowid: Val,
+    pub record: Val,
+    pub old_row: OldRow<'a>,
+    pub before: BeforeWrite,
+    /// The name that the change is counted under.
+    pub changed_table: &'a str,
+}
+
+impl Operation for WriteRow<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let cursor = self.cursor.cursor;
+        match self.before {
+            BeforeWrite::Nothing => {}
+            BeforeWrite::FinishDeferredSeek => {
+                program.emit_insn(Insn::FinishSeek { cursor_id: cursor });
+            }
+        }
+        let flag = match self.old_row {
+            OldRow::None {
+                cursor_moved: false,
+            } => InsertFlags::new(),
+            OldRow::None { cursor_moved: true } => InsertFlags::new().require_seek(),
+            OldRow::Overwrite => InsertFlags::new().skip_last_rowid(),
+            OldRow::DeleteFirst { table_name } => {
+                program.emit_insn(Insn::Delete {
+                    cursor_id: cursor,
+                    table_name: table_name.to_string(),
+                    is_part_of_update: true,
+                });
+                InsertFlags::new().skip_last_rowid()
+            }
+            OldRow::Move { table_name } => {
+                program.emit_insn(Insn::Delete {
+                    cursor_id: cursor,
+                    table_name: table_name.to_string(),
+                    is_part_of_update: true,
+                });
+                InsertFlags::new()
+                    .require_seek()
+                    .update_rowid_change()
+                    .skip_last_rowid()
+            }
+        };
+        program.emit_insn(Insn::Insert {
+            cursor,
+            key_reg: self.rowid.reg,
+            record_reg: self.record.reg,
+            flag,
+            table_name: self.changed_table.to_string(),
+        });
     }
 }
 
