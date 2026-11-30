@@ -29,6 +29,7 @@ use crate::ast::{self, Expr, RefAct, ResolveType, SubqueryType, TableInternalId,
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::{
+    env::{After, WithBindings, WithoutBindings},
     row_loop::{DeclareLoop, RowLoop},
     slot::{Counter, Counts, JumpIfZero, SetCounter, SetLimitPlusOffset},
     subroutine::Sub,
@@ -2363,9 +2364,15 @@ fn emit_check_constraint_bytecode(
                 {
                     // Turn off the column register cache, or a column named
                     // `value` would replace the `value` that DECODE reads.
-                    resolver.expr_to_reg_cache_enabled = false;
-                    emit_constraint_values_decode(program, resolver, &table, &mut constraint_info)?;
-                    resolver.enable_expr_to_reg_cache();
+                    WithoutBindings(|resolver: &mut Resolver| {
+                        emit_constraint_values_decode(
+                            program,
+                            resolver,
+                            &table,
+                            &mut constraint_info,
+                        )
+                    })
+                    .run(resolver)?;
                 }
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
@@ -2487,70 +2494,69 @@ pub(crate) fn with_columns_in_registers<'a>(
             };
         column_mappings.push((col_name, register));
     }
-    let initial_cache_size = resolver.expr_to_reg_cache.len();
     let joined_table = referenced_tables.and_then(|tables| tables.joined_tables().first());
+    // The bindings end with the body, also on an error.
+    WithBindings {
+        after: After::Off,
+        body: |resolver: &mut Resolver| {
+            // Map rowid aliases to the actual rowid register.
+            // We cache both unqualified (Expr::Id) and qualified (Expr::Qualified) forms
+            // so that CHECK expressions like `CHECK(rowid > 0)` and `CHECK(t.rowid > 0)` both resolve.
+            for rowid_name in ROWID_STRS {
+                let rowid_expr = ast::Expr::Id(ast::Name::exact(rowid_name.to_string()));
+                resolver.cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg, false);
+                let qualified_expr = ast::Expr::Qualified(
+                    ast::Name::exact(table_name.to_string()),
+                    ast::Name::exact(rowid_name.to_string()),
+                );
+                resolver.cache_expr_reg(Cow::Owned(qualified_expr), rowid_reg, false);
+            }
 
-    // Map rowid aliases to the actual rowid register.
-    // We cache both unqualified (Expr::Id) and qualified (Expr::Qualified) forms
-    // so that CHECK expressions like `CHECK(rowid > 0)` and `CHECK(t.rowid > 0)` both resolve.
-    for rowid_name in ROWID_STRS {
-        let rowid_expr = ast::Expr::Id(ast::Name::exact(rowid_name.to_string()));
-        resolver.cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg, false);
-        let qualified_expr = ast::Expr::Qualified(
-            ast::Name::exact(table_name.to_string()),
-            ast::Name::exact(rowid_name.to_string()),
-        );
-        resolver.cache_expr_reg(Cow::Owned(qualified_expr), rowid_reg, false);
-    }
+            // Map each column to its register (both unqualified and qualified forms).
+            for (col_name, register) in column_mappings.iter().copied() {
+                let column_expr = ast::Expr::Id(ast::Name::exact(col_name.to_string()));
+                resolver.cache_expr_reg(Cow::Owned(column_expr), register, false);
+                let qualified_expr = ast::Expr::Qualified(
+                    ast::Name::exact(table_name.to_string()),
+                    ast::Name::exact(col_name.to_string()),
+                );
+                resolver.cache_expr_reg(Cow::Owned(qualified_expr), register, false);
+            }
 
-    // Map each column to its register (both unqualified and qualified forms).
-    for (col_name, register) in column_mappings.iter().copied() {
-        let column_expr = ast::Expr::Id(ast::Name::exact(col_name.to_string()));
-        resolver.cache_expr_reg(Cow::Owned(column_expr), register, false);
-        let qualified_expr = ast::Expr::Qualified(
-            ast::Name::exact(table_name.to_string()),
-            ast::Name::exact(col_name.to_string()),
-        );
-        resolver.cache_expr_reg(Cow::Owned(qualified_expr), register, false);
-    }
-
-    if let Some(joined_table) = joined_table {
-        resolver.cache_expr_reg(
-            Cow::Owned(ast::Expr::RowId {
-                database: None,
-                table: joined_table.internal_id,
-            }),
-            rowid_reg,
-            false,
-        );
-
-        for (col_name, register) in column_mappings.iter().copied() {
-            if let Some((idx, col)) = joined_table.columns().iter().enumerate().find(|(_, c)| {
-                c.name
-                    .as_ref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
-            }) {
+            if let Some(joined_table) = joined_table {
                 resolver.cache_expr_reg(
-                    Cow::Owned(ast::Expr::Column {
+                    Cow::Owned(ast::Expr::RowId {
                         database: None,
                         table: joined_table.internal_id,
-                        column: idx,
-                        is_rowid_alias: col.is_rowid_alias(),
                     }),
-                    register,
+                    rowid_reg,
                     false,
                 );
+
+                for (col_name, register) in column_mappings.iter().copied() {
+                    if let Some((idx, col)) =
+                        joined_table.columns().iter().enumerate().find(|(_, c)| {
+                            c.name
+                                .as_ref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
+                        })
+                    {
+                        resolver.cache_expr_reg(
+                            Cow::Owned(ast::Expr::Column {
+                                database: None,
+                                table: joined_table.internal_id,
+                                column: idx,
+                                is_rowid_alias: col.is_rowid_alias(),
+                            }),
+                            register,
+                            false,
+                        );
+                    }
+                }
             }
-        }
+
+            emit(program, resolver, &stored_column_mappings)
+        },
     }
-
-    resolver.enable_expr_to_reg_cache();
-
-    let result = emit(program, resolver, &stored_column_mappings);
-
-    // Always restore resolver state, even on error.
-    resolver.expr_to_reg_cache.truncate(initial_cache_size);
-    resolver.expr_to_reg_cache_enabled = false;
-
-    result
+    .run(resolver)
 }

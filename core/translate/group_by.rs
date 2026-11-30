@@ -1,6 +1,9 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder};
-use crate::ops::Opens;
+use crate::ops::{
+    env::{After, WithBindings},
+    Opens,
+};
 use crate::translate::expr_context::ExprContext;
 
 use super::{
@@ -753,40 +756,42 @@ pub fn group_by_process_single_group(
                 program.emit_column_or_rowid(*pseudo_cursor, leaf_start_idx + i, leaf_regs + i);
             }
 
-            let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
-            let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
-            for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                );
-            }
-            t_ctx.resolver.enable_expr_to_reg_cache();
+            let leaf_columns = std::mem::take(&mut t_ctx.agg_leaf_columns);
+            let reg_agg_start = t_ctx.reg_agg_start;
+            WithBindings {
+                after: After::Restore,
+                body: |resolver: &mut Resolver<'_>| -> Result<()> {
+                    for (i, leaf_expr) in leaf_columns.into_iter().enumerate() {
+                        resolver.cache_expr_reg(
+                            std::borrow::Cow::Owned(leaf_expr),
+                            leaf_regs + i,
+                            false,
+                        );
+                    }
 
-            for (i, agg) in plan.aggregates.iter().enumerate() {
-                let agg_start_reg = t_ctx
-                    .reg_agg_start
-                    .expect("aggregate registers must be initialized");
-                let agg_result_reg = agg_start_reg + i;
-                Scope::new(program).run(AggregateRowStep {
-                    tables: &plan.table_references,
-                    aggregate: agg,
-                    args: AggArgumentSource::new_from_expression(
-                        &agg.func,
-                        &agg.args,
-                        &agg.distinctness,
-                    ),
-                    into: Val::seam_from_register(agg_result_reg),
-                    resolver: &t_ctx.resolver,
-                    best_row: BestRow::Of(&bare_column_rows),
-                    filter: agg.filter_expr.as_ref(),
-                    duplicate: Duplicate::SkipsStep,
-                })?;
+                    for (i, agg) in plan.aggregates.iter().enumerate() {
+                        let agg_start_reg =
+                            reg_agg_start.expect("aggregate registers must be initialized");
+                        let agg_result_reg = agg_start_reg + i;
+                        Scope::new(program).run(AggregateRowStep {
+                            tables: &plan.table_references,
+                            aggregate: agg,
+                            args: AggArgumentSource::new_from_expression(
+                                &agg.func,
+                                &agg.args,
+                                &agg.distinctness,
+                            ),
+                            into: Val::seam_from_register(agg_result_reg),
+                            resolver,
+                            best_row: BestRow::Of(&bare_column_rows),
+                            filter: agg.filter_expr.as_ref(),
+                            duplicate: Duplicate::SkipsStep,
+                        })?;
+                    }
+                    Ok(())
+                },
             }
-
-            t_ctx.resolver.expr_to_reg_cache.truncate(cache_len);
-            t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
+            .run(&mut t_ctx.resolver)?;
         }
         GroupByRowSource::MainLoop { start_reg_src, .. } => {
             let mut offset = 0;

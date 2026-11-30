@@ -4,6 +4,7 @@ use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::env::{After, WithBindings};
 use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow, ConstraintHalt,
     ConvertKey, CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, Failed,
@@ -32,9 +33,8 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_returning_results, emit_returning_scan_back, emit_table_column,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
+            bind_returning_row_image, emit_returning_results, emit_returning_scan_back,
+            emit_table_column, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
             ReturningBufferCtx,
         },
         fkeys::{
@@ -2500,36 +2500,38 @@ fn emit_update_insns<'a>(
                 .iter()
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());
             if has_post_write_returning_subqueries {
-                let cache_state = seed_returning_row_image_in_cache(
-                    program,
-                    table_references,
-                    start,
-                    effective_rowid_reg,
-                    &mut t_ctx.resolver,
-                    &layout,
-                )?;
-                let result: Result<()> = (|| {
-                    // Emit RETURNING subqueries after Insert so correlated references
-                    // resolve against the post-write row image, not the old cursor state.
-                    for subquery in non_from_clause_subqueries
-                        .iter_mut()
-                        .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
-                    {
-                        let rerun_for_target_scan = subquery
-                            .reads_table(target_table.namespace, target_table.table.get_name());
-                        let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-                        emit_non_from_clause_subquery(
+                WithBindings {
+                    after: After::Restore,
+                    body: |resolver: &mut Resolver<'_>| -> Result<()> {
+                        bind_returning_row_image(
                             program,
-                            &t_ctx.resolver,
-                            *subquery_plan,
-                            &subquery.query_type,
-                            subquery.correlated || rerun_for_target_scan,
+                            table_references,
+                            start,
+                            effective_rowid_reg,
+                            resolver,
+                            &layout,
                         )?;
-                    }
-                    Ok(())
-                })();
-                restore_returning_row_image_in_cache(&mut t_ctx.resolver, cache_state);
-                result?;
+                        // Emit RETURNING subqueries after Insert so correlated references
+                        // resolve against the post-write row image, not the old cursor state.
+                        for subquery in non_from_clause_subqueries
+                            .iter_mut()
+                            .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
+                        {
+                            let rerun_for_target_scan = subquery
+                                .reads_table(target_table.namespace, target_table.table.get_name());
+                            let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
+                            emit_non_from_clause_subquery(
+                                program,
+                                resolver,
+                                *subquery_plan,
+                                &subquery.query_type,
+                                subquery.correlated || rerun_for_target_scan,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                }
+                .run(&mut t_ctx.resolver)?;
             }
 
             // Emit RETURNING results if specified

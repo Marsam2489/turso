@@ -1,6 +1,7 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::TriggerEvent;
 use crate::namespace::NamespaceRef;
+use crate::ops::env::{After, WithBindings};
 use crate::ops::row_write::{
     CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, FireActions, FireFkActions,
     FireTriggers, FkStep, ForeignKeysOnDelete, IndexKey, IndexLookupForm, KeyOf, NullKey, OnIgnore,
@@ -18,9 +19,8 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_returning_results, emit_returning_scan_back, emit_table_column,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            ReturningBufferCtx,
+            bind_returning_row_image, emit_returning_results, emit_returning_scan_back,
+            emit_table_column, ReturningBufferCtx,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -704,34 +704,36 @@ fn emit_delete_row_common(
         let delete_layout = ColumnLayout::Identity {
             column_count: delete_table.columns().len(),
         };
-        let cache_state = seed_returning_row_image_in_cache(
-            program,
-            table_references,
-            columns_start_reg,
-            rowid_reg,
-            &mut t_ctx.resolver,
-            &delete_layout,
-        )?;
-        let result: Result<()> = (|| {
-            for subquery in non_from_clause_subqueries
-                .iter_mut()
-                .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
-            {
-                let rerun_for_target_scan =
-                    subquery.reads_table(delete_table.namespace, delete_table.table.get_name());
-                let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-                emit_non_from_clause_subquery(
+        WithBindings {
+            after: After::Restore,
+            body: |resolver: &mut Resolver<'_>| -> Result<()> {
+                bind_returning_row_image(
                     program,
-                    &t_ctx.resolver,
-                    *subquery_plan,
-                    &subquery.query_type,
-                    subquery.correlated || rerun_for_target_scan,
+                    table_references,
+                    columns_start_reg,
+                    rowid_reg,
+                    resolver,
+                    &delete_layout,
                 )?;
-            }
-            Ok(())
-        })();
-        restore_returning_row_image_in_cache(&mut t_ctx.resolver, cache_state);
-        result?;
+                for subquery in non_from_clause_subqueries
+                    .iter_mut()
+                    .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
+                {
+                    let rerun_for_target_scan =
+                        subquery.reads_table(delete_table.namespace, delete_table.table.get_name());
+                    let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
+                    emit_non_from_clause_subquery(
+                        program,
+                        resolver,
+                        *subquery_plan,
+                        &subquery.query_type,
+                        subquery.correlated || rerun_for_target_scan,
+                    )?;
+                }
+                Ok(())
+            },
+        }
+        .run(&mut t_ctx.resolver)?;
         emit_returning_results(
             program,
             table_references,

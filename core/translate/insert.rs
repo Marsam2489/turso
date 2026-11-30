@@ -4,6 +4,7 @@ use crate::ast::{
     TriggerTime, Upsert, UpsertDo, With,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::env::{After, WithBindings};
 use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcChange, CdcRow, ChildrenWithKey, ConstraintHalt,
     ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EntryRowid, Failed, FireActions,
@@ -34,10 +35,10 @@ use crate::{
             emit_cdc_autocommit_commit, emit_check_constraints, prepare_cdc_if_necessary, Resolver,
         },
         expr::{
-            bind_and_rewrite_expr, emit_returning_results, emit_returning_scan_back,
-            process_returning_clause, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, BindingBehavior, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            bind_and_rewrite_expr, bind_returning_row_image, emit_returning_results,
+            emit_returning_scan_back, process_returning_clause, translate_expr,
+            translate_expr_no_constant_opt, walk_expr, BindingBehavior, NoConstantOptReason,
+            ReturningBufferCtx, WalkControl,
         },
         fkeys::child_index_for_fk,
         plan::{
@@ -1242,34 +1243,36 @@ pub(crate) fn emit_returning_subqueries(
         .joined_tables()
         .first()
         .expect("INSERT RETURNING target table must exist");
-    let cache_state = seed_returning_row_image_in_cache(
-        program,
-        table_references,
-        reg_columns_start,
-        rowid_reg,
-        resolver,
-        layout,
-    )?;
-    let result: Result<()> = (|| {
-        for subquery in returning_subqueries
-            .iter_mut()
-            .filter(|s| !s.has_been_evaluated())
-        {
-            let rerun_for_target_scan =
-                subquery.reads_table(target_table.namespace, target_table.table.get_name());
-            let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-            emit_non_from_clause_subquery(
+    WithBindings {
+        after: After::Restore,
+        body: |resolver: &mut Resolver<'_>| -> Result<()> {
+            bind_returning_row_image(
                 program,
+                table_references,
+                reg_columns_start,
+                rowid_reg,
                 resolver,
-                *subquery_plan,
-                &subquery.query_type,
-                subquery.correlated || rerun_for_target_scan,
+                layout,
             )?;
-        }
-        Ok(())
-    })();
-    restore_returning_row_image_in_cache(resolver, cache_state);
-    result
+            for subquery in returning_subqueries
+                .iter_mut()
+                .filter(|s| !s.has_been_evaluated())
+            {
+                let rerun_for_target_scan =
+                    subquery.reads_table(target_table.namespace, target_table.table.get_name());
+                let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
+                emit_non_from_clause_subquery(
+                    program,
+                    resolver,
+                    *subquery_plan,
+                    &subquery.query_type,
+                    subquery.correlated || rerun_for_target_scan,
+                )?;
+            }
+            Ok(())
+        },
+    }
+    .run(resolver)
 }
 
 pub(crate) fn emit_remember_written_rowid(

@@ -19,7 +19,10 @@ use crate::ops::row_write::{
     ProbeUniqueIndex, RecordPlace, RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport,
     SeekForm, SeekRow, SkipUnlessMember, WriteRow,
 };
-use crate::ops::{OpenCursor, Opens, Scope, Val};
+use crate::ops::{
+    env::{After, WithBindings},
+    OpenCursor, Opens, Scope, Val,
+};
 use crate::schema::{
     BTreeTable, Column, ColumnLayout, IndexColumn, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
 };
@@ -44,10 +47,9 @@ use crate::{
     translate::{
         emitter::Resolver,
         expr::{
-            emit_returning_results, emit_table_column, expr_type::column_custom_type_names,
-            process_returning_clause, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr_mut, NoConstantOptReason,
+            bind_returning_row_image, emit_returning_results, emit_table_column,
+            expr_type::column_custom_type_names, process_returning_clause, translate_expr,
+            translate_expr_no_constant_opt, walk_expr_mut, NoConstantOptReason,
         },
         insert::Insertion,
         plan::{
@@ -1753,62 +1755,68 @@ fn emit_do_update_subqueries<'a>(
     )?;
 
     // Only a correlated subquery reads the conflicting row or `excluded`.
-    let cache_state = if subqueries.iter().any(|subquery| subquery.correlated) {
-        let cache_state = seed_returning_row_image_in_cache(
-            program,
-            &table_references,
-            current_start,
-            rowid_reg,
-            resolver,
-            layout,
-        )?;
-        let excluded_start =
-            excluded_decoded_start.unwrap_or_else(|| insertion.first_col_register());
-        resolver.cache_expr_reg(
-            Cow::Owned(ast::Expr::RowId {
-                database: None,
-                table: excluded_id,
-            }),
-            insertion.key_register(),
-            false,
-        );
-        for (i, column) in table_references.joined_tables()[0]
-            .columns()
-            .iter()
-            .enumerate()
-        {
-            let reg = if column.is_rowid_alias() {
-                insertion.key_register()
-            } else {
-                layout.to_register(excluded_start, i)
-            };
-            let expr = ast::Expr::Column {
-                database: None,
-                table: excluded_id,
-                column: i,
-                is_rowid_alias: column.is_rowid_alias(),
-            };
-            resolver.cache_expr_reg(Cow::Owned(expr), reg, false);
-        }
-        Some(cache_state)
-    } else {
-        None
+    let any_correlated = subqueries.iter().any(|subquery| subquery.correlated);
+    let mut emit_subqueries = |program: &mut ProgramBuilder, resolver: &mut Resolver<'_>| {
+        subqueries.iter_mut().try_for_each(|subquery| {
+            let plan = subquery.consume_plan(EvalAt::Loop(0));
+            emit_non_from_clause_subquery(
+                program,
+                resolver,
+                *plan,
+                &subquery.query_type,
+                subquery.correlated,
+            )
+            .map(|_| ())
+        })
     };
-    let result = subqueries.iter_mut().try_for_each(|subquery| {
-        let plan = subquery.consume_plan(EvalAt::Loop(0));
-        emit_non_from_clause_subquery(
-            program,
-            resolver,
-            *plan,
-            &subquery.query_type,
-            subquery.correlated,
-        )
-        .map(|_| ())
-    });
-    if let Some(cache_state) = cache_state {
-        restore_returning_row_image_in_cache(resolver, cache_state);
+    // A correlated subquery reads the row image and the EXCLUDED row as
+    // bindings.
+    if !any_correlated {
+        return emit_subqueries(program, resolver);
     }
-    result
+    WithBindings {
+        after: After::Restore,
+        body: |resolver: &mut Resolver<'_>| -> crate::Result<()> {
+            bind_returning_row_image(
+                program,
+                &table_references,
+                current_start,
+                rowid_reg,
+                resolver,
+                layout,
+            )?;
+            let excluded_start =
+                excluded_decoded_start.unwrap_or_else(|| insertion.first_col_register());
+            resolver.cache_expr_reg(
+                Cow::Owned(ast::Expr::RowId {
+                    database: None,
+                    table: excluded_id,
+                }),
+                insertion.key_register(),
+                false,
+            );
+            for (i, column) in table_references.joined_tables()[0]
+                .columns()
+                .iter()
+                .enumerate()
+            {
+                let reg = if column.is_rowid_alias() {
+                    insertion.key_register()
+                } else {
+                    layout.to_register(excluded_start, i)
+                };
+                let expr = ast::Expr::Column {
+                    database: None,
+                    table: excluded_id,
+                    column: i,
+                    is_rowid_alias: column.is_rowid_alias(),
+                };
+                resolver.cache_expr_reg(Cow::Owned(expr), reg, false);
+            }
+            emit_subqueries(program, resolver)
+        },
+    }
+    .run(resolver)
 }
 
 /// The resolve type a constraint Halt in the DO UPDATE arm carries. SQLite

@@ -23,19 +23,8 @@ use crate::{
     },
     Result,
 };
-use std::borrow::Cow;
 
-/// Says that the value of `expr` is in `val` from here on. Code that
-/// computes an expression equal to `expr` then reads `val`, when the cache
-/// of the resolver is on.
-///
-/// This is the environment of section 4 of `SPEC.md` in its smallest form.
-/// Sites: the results of the functions of a window and the columns that a
-/// window carries from its source, which the outer query reads
-/// (`window.rs`).
-pub fn bind_expr<'a>(resolver: &mut Resolver<'a>, expr: Cow<'a, ast::Expr>, val: Val) {
-    resolver.cache_expr_reg(expr, val.reg, false);
-}
+pub use super::env::bind_expr;
 
 /// Whether the program may compute a constant expression once, after all
 /// other instructions.

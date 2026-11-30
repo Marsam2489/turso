@@ -14,6 +14,7 @@ pub mod aggregate;
 pub mod control;
 pub mod coroutine;
 pub mod cursor_move;
+pub mod env;
 pub mod eval;
 pub mod function_call;
 pub mod hash_join;
