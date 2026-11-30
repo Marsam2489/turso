@@ -5,7 +5,9 @@ use crate::casts::{resolve, wraps_negative_integers, CastType};
 use crate::catalog::{pg_type_category, pg_type_name, pg_type_oid};
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, format_type, undefined_operator_of};
-use crate::pg_type::{built_in_type, type_input, IntegerOperator, IntegerType};
+use crate::pg_type::{
+    built_in_type, type_input, FloatOperator, FloatType, IntegerOperator, IntegerType,
+};
 use turso_core::ast;
 use turso_core::dialect::{
     CastContext, ChosenOperator, EngineType, OperandType, OperatorChoice, OperatorFunction,
@@ -78,7 +80,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
         _ => {
             let choice = implicit_cast_choice(op, &types);
-            return Ok(choice.unwrap_or_else(|| integer_operator_choice(op, &types)));
+            return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
         }
     };
     let as_oid;
@@ -113,7 +115,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
-        function: integer_operator_function(op, &[ty, ty]),
+        function: operator_function(op, &[ty, ty]),
     }))
 }
 
@@ -289,12 +291,13 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
 
 /// FIXME(registered-types): Two integers that have no registered type, such as two integers written in the statement or count(*), are left to the engine, because one engine type stands for integer and bigint (see `engine_type_oid`). So `2147483647 + 1` gives 2147483648, where PostgreSQL fails with 22003. A type for an integer literal by its value, and for a function result from prorettype of its pg_proc row, replace this.
 /// The choice of the operator that runs `op` on operands that are all
-/// integers, one of them at least of a registered integer type.
-fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
+/// integers, one of them at least of a registered integer type, or that are
+/// all of registered float types.
+fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
     let Some(types) = types.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
         return OperatorChoice::LeftToTheEngine;
     };
-    let Some(function) = integer_operator_function(op, &types) else {
+    let Some(function) = operator_function(op, &types) else {
         return OperatorChoice::LeftToTheEngine;
     };
     let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
@@ -306,7 +309,7 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     let row = OPERATORS
         .iter()
         .find(takes_these)
-        .expect("an integer operator function is the oprcode of a row");
+        .expect("an operator function is the oprcode of a row");
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
@@ -315,27 +318,75 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     })
 }
 
+/// The function that runs `op` on operands of exactly these types.
+fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    integer_operator_function(op, types).or_else(|| float_operator_function(op, types))
+}
+
+/// FIXME(registered-types): A float that has no registered type, such as a decimal written in the statement or the result of a function, is left to the engine, because the engine type REAL stands for double precision and numeric. A type for each value replaces this.
+fn float_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    if types.iter().any(|ty| ty.engine.is_some()) {
+        return None;
+    }
+    typed_operator_function(types, float_type, |left, right| {
+        let operator = FloatOperator::find(op, left, right)?;
+        Some((
+            operator.function_name(),
+            operator.result().name().to_string(),
+        ))
+    })
+}
+
 fn integer_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
     if types.iter().all(|ty| ty.engine.is_some()) {
         return None;
     }
-    let integer_types = types
+    typed_operator_function(types, integer_type, |left, right| {
+        let operator = IntegerOperator::find(op, left, right)?;
+        Some((
+            operator.function_name(),
+            operator.result().name().to_string(),
+        ))
+    })
+}
+
+/// The function of the row whose operands are the types that
+/// `type_of` finds for `types`. `find` gives the name of the function and the
+/// name of its result type for the left operand (none for a prefix operator)
+/// and the right operand.
+fn typed_operator_function<T>(
+    types: &[&Checked],
+    type_of: fn(i64) -> Option<T>,
+    find: impl Fn(Option<T>, T) -> Option<(String, String)>,
+) -> Option<OperatorFunction>
+where
+    T: Copy,
+{
+    let operand_types = types
         .iter()
-        .map(|ty| integer_type(ty.oid))
+        .map(|ty| type_of(ty.oid))
         .collect::<Option<Vec<_>>>()?;
-    let operator = match integer_types[..] {
-        [right] => IntegerOperator::find(op, None, right),
-        [left, right] => IntegerOperator::find(op, Some(left), right),
+    let (name, result) = match operand_types[..] {
+        [right] => find(None, right),
+        [left, right] => find(Some(left), right),
         _ => None,
     }?;
     Some(OperatorFunction {
-        name: operator.function_name(),
+        name,
         result: ast::Type {
-            name: operator.result().name().to_string(),
+            name: result,
             size: None,
             array_dimensions: 0,
         },
     })
+}
+
+fn float_type(oid: i64) -> Option<FloatType> {
+    match oid {
+        FLOAT4 => Some(FloatType::Float4),
+        FLOAT8 => Some(FloatType::Float8),
+        _ => None,
+    }
 }
 
 fn integer_type(oid: i64) -> Option<IntegerType> {
