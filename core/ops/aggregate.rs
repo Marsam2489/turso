@@ -1,0 +1,670 @@
+//! The steps of an aggregate function: one step for each row, and the final
+//! value.
+//!
+//! The operations are:
+//! - [`AccumulatorStep`], which adds the arguments of one row to an
+//!   accumulator;
+//! - [`AggregateRowStep`], which does the same for an aggregate of a query,
+//!   with its FILTER and its ORDER BY;
+//! - [`AggregateFinal`], which turns an accumulator into the result.
+//!
+//! The paths in the comments are relative to `core/translate/`.
+
+use super::{
+    val::{Val, Vals},
+    Operation,
+};
+use crate::{
+    ast,
+    function::{AccumulatorFunc, AggFunc},
+    sync::Arc,
+    translate::{
+        aggregation::open_aggregate_sorter,
+        collate::CollationSeq,
+        emitter::Resolver,
+        expr::{resolve_expr, translate_expr},
+        expr_context::ExprContext,
+        group_by::group_by_create_pseudo_table,
+        order_by::sorter_insert,
+        plan::{Aggregate, Distinctness, TableReferences},
+    },
+    vdbe::{
+        builder::ProgramBuilder,
+        insn::{AggStepData, Insn},
+    },
+    LimboError, Result,
+};
+
+/// Where the arguments of an aggregate step come from.
+pub enum AggArgumentSource<'a> {
+    /// Earlier code put the arguments in registers that follow each other.
+    /// Sites: GROUP BY without a sorter, where the main loop is in group
+    /// order (`group_by.rs`), and the rows that an ordered aggregate reads
+    /// back from its sorter.
+    Register {
+        args: Vals,
+        aggregate: &'a Aggregate,
+    },
+    /// The step computes the arguments from their expressions. Sites:
+    /// aggregates without GROUP BY, window functions, and GROUP BY with a
+    /// sorter, where the columns of the arguments are in the expression
+    /// cache.
+    Expression {
+        func: &'a AggFunc,
+        args: &'a Vec<ast::Expr>,
+        distinctness: &'a Distinctness,
+    },
+}
+
+impl<'a> AggArgumentSource<'a> {
+    pub fn new_from_expression(
+        func: &'a AggFunc,
+        args: &'a Vec<ast::Expr>,
+        distinctness: &'a Distinctness,
+    ) -> Self {
+        Self::Expression {
+            func,
+            args,
+            distinctness,
+        }
+    }
+
+    pub fn distinctness(&self) -> &Distinctness {
+        match self {
+            AggArgumentSource::Register { aggregate, .. } => &aggregate.distinctness,
+            AggArgumentSource::Expression { distinctness, .. } => distinctness,
+        }
+    }
+
+    pub fn agg_func(&self) -> &AggFunc {
+        match self {
+            AggArgumentSource::Register { aggregate, .. } => &aggregate.func,
+            AggArgumentSource::Expression { func, .. } => func,
+        }
+    }
+
+    pub fn arg_at(&self, idx: usize) -> &ast::Expr {
+        match self {
+            AggArgumentSource::Register { aggregate, .. } => &aggregate.args[idx],
+            AggArgumentSource::Expression { args, .. } => &args[idx],
+        }
+    }
+
+    pub fn num_args(&self) -> usize {
+        match self {
+            AggArgumentSource::Register { aggregate, .. } => aggregate.args.len(),
+            AggArgumentSource::Expression { args, .. } => args.len(),
+        }
+    }
+
+    /// The register of argument `arg_idx`. An argument that is an expression
+    /// is computed here, or found in a register that already holds it.
+    fn lower_arg(
+        &self,
+        program: &mut ProgramBuilder,
+        tables: &TableReferences,
+        resolver: &Resolver,
+        arg_idx: usize,
+    ) -> Result<usize> {
+        match self {
+            AggArgumentSource::Register { args, .. } => Ok(args.start + arg_idx),
+            AggArgumentSource::Expression { args, .. } => {
+                resolve_expr(program, Some(tables), &args[arg_idx], resolver)
+            }
+        }
+    }
+}
+
+/// Adds the arguments of the current row to the accumulator `into`.
+///
+/// A DISTINCT aggregate first tests its argument. For a value that it saw
+/// before, it jumps to the conflict label of its distinct context, which the
+/// site places after the step.
+pub struct AccumulatorStep<'a, 'r, 's> {
+    pub tables: &'a TableReferences,
+    pub args: AggArgumentSource<'a>,
+    pub into: Val,
+    pub resolver: &'r Resolver<'s>,
+    /// The fraction of `percentile_cont` and `percentile_disc`, which the
+    /// statement computes once before the loop. `None` for other functions.
+    pub fraction: Option<Val>,
+    /// For min() and max(): the value that the step sets to 0 when the row
+    /// is the new minimum or maximum, and to 1 when it is not.
+    pub best_row: Option<Val>,
+}
+
+impl Operation for AccumulatorStep<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let Self {
+            tables,
+            args: source,
+            into,
+            resolver,
+            fraction,
+            best_row,
+        } = self;
+        let num_args = source.num_args();
+        let func = source.agg_func();
+        let best_row = best_row.map(|val| val.reg);
+        // One argument, with the DISTINCT test. Most functions take this.
+        let one_arg = |program: &mut ProgramBuilder| -> Result<usize> {
+            let reg = source.lower_arg(program, tables, resolver, 0)?;
+            lower_distinct(program, source.distinctness(), reg);
+            Ok(reg)
+        };
+        let step = match func {
+            AggFunc::Avg => {
+                if num_args != 1 {
+                    crate::bail_parse_error!("avg bad number of arguments");
+                }
+                StepInsn::plain(AggFunc::Avg, one_arg(program)?)
+            }
+            AggFunc::Count0 => {
+                let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
+                let reg = lower_const_arg(program, tables, resolver, &expr)?;
+                lower_distinct(program, source.distinctness(), reg);
+                StepInsn::plain(AggFunc::Count0, reg)
+            }
+            AggFunc::Count => {
+                if num_args != 1 {
+                    crate::bail_parse_error!("count bad number of arguments");
+                }
+                StepInsn::plain(AggFunc::Count, one_arg(program)?)
+            }
+            AggFunc::GroupConcat => {
+                if num_args != 1 && num_args != 2 {
+                    crate::bail_parse_error!("group_concat bad number of arguments");
+                }
+                // The delimiter comes before the value.
+                let delimiter = if num_args == 2 {
+                    source.lower_arg(program, tables, resolver, 1)?
+                } else {
+                    let delimiter_expr =
+                        ast::Expr::Literal(ast::Literal::String(String::from("\",\"")));
+                    lower_const_arg(program, tables, resolver, &delimiter_expr)?
+                };
+                StepInsn {
+                    delimiter,
+                    ..StepInsn::plain(AggFunc::GroupConcat, one_arg(program)?)
+                }
+            }
+            AggFunc::Max | AggFunc::Min => {
+                if num_args != 1 {
+                    if matches!(func, AggFunc::Max) {
+                        crate::bail_parse_error!("max bad number of arguments");
+                    }
+                    crate::bail_parse_error!("min bad number of arguments");
+                }
+                let col = one_arg(program)?;
+                let collation =
+                    ExprContext::new(Some(tables), resolver).expr_collation(source.arg_at(0))?;
+                StepInsn {
+                    collation,
+                    best_row,
+                    ..StepInsn::plain(func.clone(), col)
+                }
+            }
+            #[cfg(feature = "json")]
+            AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => {
+                if num_args != 2 {
+                    crate::bail_parse_error!("max bad number of arguments");
+                }
+                let key = one_arg(program)?;
+                let value = source.lower_arg(program, tables, resolver, 1)?;
+                // The instruction names the text form for both functions.
+                StepInsn {
+                    delimiter: value,
+                    ..StepInsn::plain(AggFunc::JsonGroupObject, key)
+                }
+            }
+            #[cfg(feature = "json")]
+            AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
+                if num_args != 1 {
+                    crate::bail_parse_error!("max bad number of arguments");
+                }
+                // The instruction names the text form for both functions.
+                StepInsn::plain(AggFunc::JsonGroupArray, one_arg(program)?)
+            }
+            AggFunc::StringAgg => {
+                if num_args != 2 {
+                    crate::bail_parse_error!("string_agg bad number of arguments");
+                }
+                // No DISTINCT test: string_agg does not take DISTINCT here.
+                let col = source.lower_arg(program, tables, resolver, 0)?;
+                let delimiter = source.lower_arg(program, tables, resolver, 1)?;
+                StepInsn {
+                    delimiter,
+                    ..StepInsn::plain(AggFunc::StringAgg, col)
+                }
+            }
+            AggFunc::Sum => {
+                if num_args != 1 {
+                    crate::bail_parse_error!("sum bad number of arguments");
+                }
+                StepInsn::plain(AggFunc::Sum, one_arg(program)?)
+            }
+            AggFunc::Total => {
+                if num_args != 1 {
+                    crate::bail_parse_error!("total bad number of arguments");
+                }
+                StepInsn::plain(AggFunc::Total, one_arg(program)?)
+            }
+            AggFunc::ArrayAgg => {
+                resolver.require_custom_types("Array features")?;
+                if num_args != 1 {
+                    crate::bail_parse_error!("array_agg bad number of arguments");
+                }
+                StepInsn::plain(AggFunc::ArrayAgg, one_arg(program)?)
+            }
+            AggFunc::Mode => {
+                // The planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to
+                // the one argument `[x]`.
+                if num_args != 1 {
+                    crate::bail_parse_error!("mode bad number of arguments");
+                }
+                let col = source.lower_arg(program, tables, resolver, 0)?;
+                // The final step sorts text with the collation of the value.
+                let collation = ordered_set_collation(
+                    func,
+                    source.arg_at(0),
+                    &ExprContext::new(Some(tables), resolver),
+                )?;
+                StepInsn {
+                    collation,
+                    ..StepInsn::plain(AggFunc::Mode, col)
+                }
+            }
+            AggFunc::PercentileCont | AggFunc::PercentileDisc => {
+                // The planner rewrites `percentile_*(fraction) WITHIN GROUP
+                // (ORDER BY x)` to the arguments `[x, fraction]`. The
+                // statement computes and checks the fraction once, before
+                // the loop.
+                if num_args != 2 {
+                    crate::bail_parse_error!("percentile bad number of arguments");
+                }
+                let col = source.lower_arg(program, tables, resolver, 0)?;
+                let fraction =
+                    fraction.expect("percentile fraction register must be set by InitLoop::emit");
+                let collation = ordered_set_collation(
+                    func,
+                    source.arg_at(0),
+                    &ExprContext::new(Some(tables), resolver),
+                )?;
+                StepInsn {
+                    delimiter: fraction.reg,
+                    collation,
+                    ..StepInsn::plain(func.clone(), col)
+                }
+            }
+            AggFunc::External(ref external) => {
+                let registered_argc = external.agg_args().map_err(|_| {
+                    LimboError::ExtensionError(
+                        "External aggregate function called with wrong number of arguments"
+                            .to_string(),
+                    )
+                })?;
+                if registered_argc >= 0 && registered_argc as usize != num_args {
+                    crate::bail_parse_error!(
+                        "External aggregate function called with wrong number of arguments"
+                    );
+                }
+                // The step reads the registers that follow the first one.
+                // The register of an expression can be the register of an
+                // equal constant that the statement loaded earlier, so each
+                // argument gets a register of its own.
+                let col = match &source {
+                    _ if num_args == 0 => 0,
+                    AggArgumentSource::Register { args, .. } => args.start,
+                    AggArgumentSource::Expression { args, .. } => {
+                        let start_reg = program.alloc_registers(num_args);
+                        for (i, arg) in args.iter().enumerate() {
+                            translate_expr(program, Some(tables), arg, start_reg + i, resolver)?;
+                        }
+                        start_reg
+                    }
+                };
+                // Only an aggregate of one argument can be DISTINCT.
+                if num_args == 1 {
+                    lower_distinct(program, source.distinctness(), col);
+                }
+                StepInsn::plain(
+                    AggFunc::External(if registered_argc < 0 {
+                        Arc::new(external.with_aggregate_arg_count(num_args))
+                    } else {
+                        external.clone()
+                    }),
+                    col,
+                )
+            }
+        };
+        program.emit_insn(Insn::AggStep {
+            data: Box::new(AggStepData {
+                acc_reg: into.reg,
+                col: step.col,
+                delimiter: step.delimiter,
+                func: AccumulatorFunc::Agg(step.func),
+                collation: step.collation,
+                minmax_keeps_best_reg: step.best_row,
+            }),
+        });
+        Ok(())
+    }
+}
+
+/// Where the test of a DISTINCT aggregate lands when it saw the value
+/// before.
+pub enum Duplicate {
+    /// After the step and before the end of the FILTER guard. Sites: the
+    /// steps of GROUP BY (`group_by.rs`).
+    SkipsStep,
+    /// The site places the conflict label of the distinct context. Sites:
+    /// the callers of `emit_aggregate_step` (`aggregation.rs`) that
+    /// hand-written code calls.
+    PlacedBySite,
+}
+
+/// The step of an aggregate of a query for the current row.
+///
+/// An aggregate with ORDER BY does not step here. The row goes to the
+/// sorter of the aggregate with its sort key, and [`AggregateFinal`] steps
+/// over the sorted rows.
+pub struct AggregateRowStep<'a, 'r, 's> {
+    pub tables: &'a TableReferences,
+    pub aggregate: &'a Aggregate,
+    pub args: AggArgumentSource<'a>,
+    pub into: Val,
+    pub resolver: &'r Resolver<'s>,
+    /// See [`AccumulatorStep::best_row`].
+    pub best_row: Option<Val>,
+    /// The FILTER of the aggregate. A row for which it is false or NULL
+    /// does not step.
+    pub filter: Option<&'a ast::Expr>,
+    pub duplicate: Duplicate,
+}
+
+impl Operation for AggregateRowStep<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let filtered_out = match self.filter {
+            Some(filter) => {
+                let label = program.allocate_label();
+                let filter_reg = program.alloc_register();
+                translate_expr(
+                    program,
+                    Some(self.tables),
+                    filter,
+                    filter_reg,
+                    self.resolver,
+                )?;
+                program.emit_insn(Insn::IfNot {
+                    reg: filter_reg,
+                    target_pc: label,
+                    jump_if_null: true,
+                });
+                Some(label)
+            }
+            None => None,
+        };
+        match self.aggregate.order_cursor {
+            None => AccumulatorStep {
+                tables: self.tables,
+                args: self.args,
+                into: self.into,
+                resolver: self.resolver,
+                fraction: self.aggregate.fraction_reg.map(|reg| Val { reg }),
+                best_row: self.best_row,
+            }
+            .lower(program)?,
+            Some(sorter) => lower_row_to_sorter(
+                program,
+                self.tables,
+                self.aggregate,
+                &self.args,
+                self.resolver,
+                sorter,
+            )?,
+        }
+        if let Duplicate::SkipsStep = self.duplicate {
+            if let Distinctness::Distinct { ctx, .. } = &self.aggregate.distinctness {
+                let ctx = ctx
+                    .as_ref()
+                    .expect("distinct aggregate context not populated");
+                program.preassign_label_to_next_insn(ctx.label_on_conflict);
+            }
+        }
+        if let Some(label) = filtered_out {
+            program.preassign_label_to_next_insn(label);
+        }
+        Ok(())
+    }
+}
+
+/// Turns the accumulator `into` into the result of the aggregate, in the
+/// same place.
+///
+/// An aggregate with ORDER BY first sorts the rows that
+/// [`AggregateRowStep`] kept, steps over them, and opens its sorter again
+/// for the next group.
+pub struct AggregateFinal<'a, 'r, 's> {
+    pub tables: &'a TableReferences,
+    pub aggregate: &'a Aggregate,
+    pub into: Val,
+    pub resolver: &'r Resolver<'s>,
+}
+
+impl Operation for AggregateFinal<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let Self {
+            tables,
+            aggregate,
+            into,
+            resolver,
+        } = self;
+        if let Some(cursor_id) = aggregate.order_cursor {
+            let key_count = aggregate.order_by().len();
+            let column_count = key_count + 1 + 2 * aggregate.args.len();
+            let pseudo_cursor = group_by_create_pseudo_table(program, column_count);
+            let record_reg = program.alloc_register();
+            let args_start = program.alloc_registers(aggregate.args.len().max(1));
+            let end = program.allocate_label();
+            let next = program.allocate_label();
+            program.emit_insn(Insn::OpenPseudo {
+                cursor_id: pseudo_cursor,
+                content_reg: record_reg,
+                num_fields: column_count,
+            });
+            program.emit_insn(Insn::SorterSort {
+                cursor_id,
+                pc_if_empty: end,
+            });
+            program.preassign_label_to_next_insn(next);
+            program.emit_insn(Insn::SorterData {
+                cursor_id,
+                dest_reg: record_reg,
+                pseudo_cursor,
+            });
+            for i in 0..aggregate.args.len() {
+                program.emit_column_or_rowid(pseudo_cursor, key_count + 1 + i, args_start + i);
+            }
+            let subtype_reg = program.alloc_register();
+            for i in 0..aggregate.args.len() {
+                program.emit_column_or_rowid(
+                    pseudo_cursor,
+                    key_count + 1 + aggregate.args.len() + i,
+                    subtype_reg,
+                );
+                program.emit_insn(Insn::SetSubtype {
+                    subtype_reg,
+                    dest_reg: args_start + i,
+                });
+            }
+            let mut sorted_aggregate = aggregate.clone();
+            let duplicate = if aggregate.distinct_uses_order_key() {
+                let label = program.allocate_label();
+                let Distinctness::Distinct { ctx: Some(ctx), .. } =
+                    &mut sorted_aggregate.distinctness
+                else {
+                    unreachable!("ordered DISTINCT requires a distinct context");
+                };
+                ctx.label_on_conflict = label;
+                Some(label)
+            } else {
+                sorted_aggregate.distinctness = Distinctness::NonDistinct;
+                None
+            };
+            AccumulatorStep {
+                tables,
+                args: AggArgumentSource::Register {
+                    args: Vals {
+                        start: args_start,
+                        count: aggregate.args.len(),
+                    },
+                    aggregate: &sorted_aggregate,
+                },
+                into,
+                resolver,
+                fraction: aggregate.fraction_reg.map(|reg| Val { reg }),
+                best_row: None,
+            }
+            .lower(program)?;
+            if let Some(label) = duplicate {
+                program.preassign_label_to_next_insn(label);
+            }
+            program.emit_insn(Insn::SorterNext {
+                cursor_id,
+                pc_if_next: next,
+            });
+            program.preassign_label_to_next_insn(end);
+            open_aggregate_sorter(program, tables, resolver, aggregate)?;
+        }
+        program.emit_insn(Insn::AggFinal {
+            register: into.reg,
+            func: AccumulatorFunc::Agg(aggregate.func.clone()),
+        });
+        Ok(())
+    }
+}
+
+/// The operands of one `AggStep` instruction, other than the accumulator.
+struct StepInsn {
+    func: AggFunc,
+    col: usize,
+    /// The second argument of the functions that have one. 0 for the others.
+    delimiter: usize,
+    collation: CollationSeq,
+    best_row: Option<usize>,
+}
+
+impl StepInsn {
+    /// A step with one argument, the BINARY collation and no report of a new
+    /// minimum or maximum.
+    fn plain(func: AggFunc, col: usize) -> Self {
+        Self {
+            func,
+            col,
+            delimiter: 0,
+            collation: CollationSeq::BINARY,
+            best_row: None,
+        }
+    }
+}
+
+/// The test of a DISTINCT aggregate on its argument. It jumps to the
+/// conflict label of the distinct context when the group saw the value
+/// before.
+fn lower_distinct(program: &mut ProgramBuilder, distinctness: &Distinctness, arg_reg: usize) {
+    let Distinctness::Distinct { ctx, .. } = distinctness else {
+        return;
+    };
+    let distinct_ctx = ctx
+        .as_ref()
+        .expect("distinct aggregate context not populated");
+    distinct_ctx.emit_deduplication_insns(program, 1, arg_reg);
+}
+
+/// Computes an argument that the lowering adds, in a register of its own.
+fn lower_const_arg(
+    program: &mut ProgramBuilder,
+    tables: &TableReferences,
+    resolver: &Resolver,
+    expr: &ast::Expr,
+) -> Result<usize> {
+    let target_register = program.alloc_register();
+    translate_expr(program, Some(tables), expr, target_register, resolver)
+}
+
+/// The collation that an ordered-set aggregate (mode, percentile) sorts its
+/// values with. The aggregate keeps it in its state as
+/// [`CollationSeq::to_bits`] until it sorts in the final step, and a custom
+/// collation has no bits.
+fn ordered_set_collation(
+    func: &AggFunc,
+    expr: &ast::Expr,
+    context: &ExprContext<'_, '_>,
+) -> Result<CollationSeq> {
+    let collation = context.expr_collation(expr)?;
+    if collation.is_custom() {
+        crate::bail_parse_error!(
+            "{}() does not support the custom collation {}",
+            func.as_str(),
+            collation.name()
+        );
+    }
+    Ok(collation)
+}
+
+/// Puts the current row of an aggregate with ORDER BY in its sorter: the
+/// sort key, a sequence number, the arguments and their subtypes.
+fn lower_row_to_sorter(
+    program: &mut ProgramBuilder,
+    tables: &TableReferences,
+    aggregate: &Aggregate,
+    source: &AggArgumentSource,
+    resolver: &Resolver,
+    sorter: usize,
+) -> Result<()> {
+    // The registers of the row are written again for each row, so their
+    // values cannot move to the constants of the program.
+    let span_idx = program.constants_in_place_start();
+    let key_count = aggregate.order_by().len();
+    let column_count = key_count + 1 + 2 * aggregate.args.len();
+    let start = program.alloc_registers(column_count);
+    let args_start = start + key_count + 1;
+    for (i, term) in aggregate.order_by().iter().enumerate() {
+        translate_expr(program, Some(tables), &term.expr, start + i, resolver)?;
+    }
+    program.emit_insn(Insn::Sequence {
+        cursor_id: sorter,
+        target_reg: start + key_count,
+    });
+    for i in 0..aggregate.args.len() {
+        let src_reg = if aggregate.distinct_uses_order_key() {
+            start
+        } else {
+            source.lower_arg(program, tables, resolver, i)?
+        };
+        program.emit_insn(Insn::Copy {
+            src_reg,
+            dst_reg: args_start + i,
+            extra_amount: 0,
+        });
+    }
+    for i in 0..aggregate.args.len() {
+        program.emit_insn(Insn::GetSubtype {
+            src_reg: args_start + i,
+            dest_reg: args_start + aggregate.args.len() + i,
+        });
+    }
+    if !aggregate.distinct_uses_order_key() {
+        lower_distinct(program, &aggregate.distinctness, args_start);
+    }
+    let record_reg = program.alloc_register();
+    sorter_insert(program, start, column_count, sorter, record_reg);
+    program.constant_spans_invalidate_after(span_idx);
+    Ok(())
+}

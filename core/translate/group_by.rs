@@ -9,9 +9,7 @@ use super::{
     result_row::emit_select_result,
 };
 use crate::translate::{
-    aggregation::{
-        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
-    },
+    aggregation::{emit_aggregate_final, AggArgumentSource, BareColumnRowCheck},
     expression_index::selected_expression_index,
     order_by::EmitOrderBy,
     plan::{Aggregate, NonFromClauseSubquery},
@@ -24,6 +22,10 @@ use crate::translate::{
 };
 use crate::{
     emit_explain,
+    ops::{
+        aggregate::{AggregateRowStep, Duplicate},
+        Scope, Val,
+    },
     schema::PseudoCursorType,
     translate::collate::CollationSeq,
     util::exprs_are_equivalent,
@@ -815,48 +817,20 @@ pub fn group_by_process_single_group(
                 let agg_result_reg = agg_start_reg + i;
                 let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
 
-                // FILTER: skip AggStep if filter condition is false
-                let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
-                    let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
-                        program,
-                        Some(&plan.table_references),
-                        filter_expr,
-                        filter_reg,
-                        &t_ctx.resolver,
-                    )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
-                    Some(label)
-                } else {
-                    None
-                };
-
-                let agg_arg_source =
-                    AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness);
-                emit_aggregate_step(
-                    program,
-                    &plan.table_references,
-                    agg,
-                    agg_arg_source,
-                    agg_result_reg,
-                    &t_ctx.resolver,
-                    minmax_keeps_best_reg,
-                )?;
-                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
-                    let ctx = ctx
-                        .as_ref()
-                        .expect("distinct aggregate context not populated");
-                    program.preassign_label_to_next_insn(ctx.label_on_conflict);
-                }
-
-                if let Some(label) = filter_skip_label {
-                    program.preassign_label_to_next_insn(label);
-                }
+                Scope::new(program).run(AggregateRowStep {
+                    tables: &plan.table_references,
+                    aggregate: agg,
+                    args: AggArgumentSource::new_from_expression(
+                        &agg.func,
+                        &agg.args,
+                        &agg.distinctness,
+                    ),
+                    into: Val::seam_from_register(agg_result_reg),
+                    resolver: &t_ctx.resolver,
+                    best_row: minmax_keeps_best_reg.map(Val::seam_from_register),
+                    filter: agg.filter_expr.as_ref(),
+                    duplicate: Duplicate::SkipsStep,
+                })?;
             }
 
             t_ctx.resolver.expr_to_reg_cache.truncate(cache_len);
@@ -871,52 +845,22 @@ pub fn group_by_process_single_group(
                 let agg_result_reg = agg_start_reg + i;
                 let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
 
-                // FILTER: skip AggStep if filter condition is false
-                let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
-                    let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
-                        program,
-                        Some(&plan.table_references),
-                        filter_expr,
-                        filter_reg,
-                        &t_ctx.resolver,
-                    )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
-                    Some(label)
-                } else {
-                    None
-                };
-
                 let start_reg_aggs = start_reg_src + t_ctx.non_aggregate_expressions.len();
-                let agg_arg_source = if agg.order_by().is_empty() {
+                let args = if agg.order_by().is_empty() {
                     AggArgumentSource::new_from_registers(start_reg_aggs + offset, agg)
                 } else {
                     AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness)
                 };
-                emit_aggregate_step(
-                    program,
-                    &plan.table_references,
-                    agg,
-                    agg_arg_source,
-                    agg_result_reg,
-                    &t_ctx.resolver,
-                    minmax_keeps_best_reg,
-                )?;
-                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
-                    let ctx = ctx
-                        .as_ref()
-                        .expect("distinct aggregate context not populated");
-                    program.preassign_label_to_next_insn(ctx.label_on_conflict);
-                }
-
-                if let Some(label) = filter_skip_label {
-                    program.preassign_label_to_next_insn(label);
-                }
+                Scope::new(program).run(AggregateRowStep {
+                    tables: &plan.table_references,
+                    aggregate: agg,
+                    args,
+                    into: Val::seam_from_register(agg_result_reg),
+                    resolver: &t_ctx.resolver,
+                    best_row: minmax_keeps_best_reg.map(Val::seam_from_register),
+                    filter: agg.filter_expr.as_ref(),
+                    duplicate: Duplicate::SkipsStep,
+                })?;
 
                 offset += agg.args.len();
             }

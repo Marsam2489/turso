@@ -10,6 +10,7 @@
 //! `SPEC.md` in this folder is the plan for the layer and says what is
 //! implemented.
 
+pub mod aggregate;
 pub mod eval;
 pub mod index_build;
 pub mod plain_rows;
