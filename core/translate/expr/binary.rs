@@ -1,6 +1,7 @@
 use super::*;
 use crate::ops::{
     function_call::{CallFunctionOnValues, Computed},
+    operator::{ApplyOperator, TwoValueOperator},
     Scope, Val,
 };
 use std::borrow::Cow;
@@ -533,6 +534,16 @@ pub(super) fn emit_binary_insn(
     let collation = || comparison_collation(lhs_expr, rhs_expr, &metadata);
     let cmp_flags = || CmpInsFlags::default().with_affinity(affinity);
 
+    if let Some(operator) = TwoValueOperator::of(op) {
+        Scope::new(program).run(ApplyOperator {
+            operator,
+            lhs: Val::seam_from_register(lhs),
+            rhs: Val::seam_from_register(rhs),
+            into: Val::seam_from_register(target_register),
+        });
+        return Ok(());
+    }
+
     match op {
         ast::Operator::NotEquals => {
             let if_true_label = program.allocate_label();
@@ -635,83 +646,6 @@ pub(super) fn emit_binary_insn(
                 lhs,
                 rhs,
             );
-        }
-        ast::Operator::Add => {
-            program.emit_insn(Insn::Add {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::Subtract => {
-            program.emit_insn(Insn::Subtract {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::Multiply => {
-            program.emit_insn(Insn::Multiply {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::Divide => {
-            program.emit_insn(Insn::Divide {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::Modulus => {
-            program.emit_insn(Insn::Remainder {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::And => {
-            program.emit_insn(Insn::And {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::Or => {
-            program.emit_insn(Insn::Or {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::BitwiseAnd => {
-            program.emit_insn(Insn::BitAnd {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::BitwiseOr => {
-            program.emit_insn(Insn::BitOr {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::RightShift => {
-            program.emit_insn(Insn::ShiftRight {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-        }
-        ast::Operator::LeftShift => {
-            program.emit_insn(Insn::ShiftLeft {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
         }
         ast::Operator::Is => {
             let if_true_label = program.allocate_label();
@@ -861,6 +795,17 @@ pub(super) fn emit_binary_condition_insn(
         }
     };
 
+    if let Some(operator) = TwoValueOperator::of(&op_to_use) {
+        Scope::new(program).run(ApplyOperator {
+            operator,
+            lhs: Val::seam_from_register(lhs),
+            rhs: Val::seam_from_register(rhs),
+            into: Val::seam_from_register(target_register),
+        });
+        eval_result(program, target_register);
+        return Ok(());
+    }
+
     match op_to_use {
         ast::Operator::NotEquals => {
             program.emit_insn(Insn::Ne {
@@ -933,94 +878,6 @@ pub(super) fn emit_binary_condition_insn(
                 flags: flags.null_eq(),
                 collation: collation()?,
             });
-        }
-        ast::Operator::Add => {
-            program.emit_insn(Insn::Add {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Subtract => {
-            program.emit_insn(Insn::Subtract {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Multiply => {
-            program.emit_insn(Insn::Multiply {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Divide => {
-            program.emit_insn(Insn::Divide {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Modulus => {
-            program.emit_insn(Insn::Remainder {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::And => {
-            program.emit_insn(Insn::And {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Or => {
-            program.emit_insn(Insn::Or {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::BitwiseAnd => {
-            program.emit_insn(Insn::BitAnd {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::BitwiseOr => {
-            program.emit_insn(Insn::BitOr {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::RightShift => {
-            program.emit_insn(Insn::ShiftRight {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::LeftShift => {
-            program.emit_insn(Insn::ShiftLeft {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
         }
         #[cfg(feature = "json")]
         op @ (ast::Operator::ArrowRight | ast::Operator::ArrowRightShift) => {
