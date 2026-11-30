@@ -3,7 +3,7 @@
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{row_write::Target, val::Val, Operation};
+use super::{target::Target, val::Val, Operation};
 use crate::{
     ast,
     translate::collate::CollationSeq,

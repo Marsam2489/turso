@@ -5,7 +5,7 @@ use crate::ops::{
         ApplyOperator, Comparison, JumpWhen, Nulls, Relation, Test, TruthOf, TwoValueOperator,
         WhenUnknown,
     },
-    row_write::Target,
+    target::Target,
     Scope, Val,
 };
 use std::borrow::Cow;
