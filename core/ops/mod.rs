@@ -20,6 +20,7 @@ pub mod function_call;
 pub mod hash_join;
 pub mod index_build;
 pub mod integrity;
+pub mod new_row;
 pub mod operator;
 pub mod plain_rows;
 pub mod query_source;

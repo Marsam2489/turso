@@ -217,6 +217,26 @@ impl Operation for SkipWhenNull {
     }
 }
 
+/// Jumps to `to` when the value is NULL.
+///
+/// Sites: a NOT NULL column whose conflict mode is IGNORE, which skips the
+/// row (`insert.rs`).
+pub struct LeaveWhenNull {
+    pub value: Val,
+    pub to: Target,
+}
+
+impl Operation for LeaveWhenNull {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::IsNull {
+            reg: self.value.reg,
+            target_pc: self.to.label,
+        });
+    }
+}
+
 /// A number that the statement counts down while it runs: the rows that a
 /// LIMIT still lets through, or the rows that an OFFSET still skips.
 #[derive(Debug, Clone, Copy)]

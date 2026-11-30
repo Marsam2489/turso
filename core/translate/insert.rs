@@ -5,6 +5,10 @@ use crate::ast::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::env::{After, WithBindings};
+use crate::ops::new_row::{
+    CheckGivenRowid, GenerateAutoincrementRowid, GenerateRowid, ReplaceNullWithDefault,
+    UserFacingValue,
+};
 use crate::ops::row_write::{
     AddIndexEntry, Affinities, BeforeWrite, CdcAfterImage, CdcChange, CdcRow, ChildrenWithKey,
     ConstraintHalt, ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EntryRowid, Failed,
@@ -14,7 +18,8 @@ use crate::ops::row_write::{
     RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow, SameRowCollation, SeekForm,
     SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
 };
-use crate::ops::{Jump, OpenCursor, Opens, Scope, Store, Target, Val, Vals, Value};
+use crate::ops::state::LeaveWhenNull;
+use crate::ops::{Block, Jump, OpenCursor, Opens, Scope, Store, Target, Val, Vals, Value};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
@@ -129,14 +134,6 @@ pub struct InsertLoopLabels {
     pub select_exhausted: Option<BranchOffset>,
 }
 
-/// Labels for rowid/key generation flow
-pub struct InsertKeyLabels {
-    /// Label to jump to when a generated key is ready for uniqueness check
-    pub key_ready_for_check: BranchOffset,
-    /// Label to jump to when no key is provided and one must be generated
-    pub key_generation: BranchOffset,
-}
-
 #[allow(dead_code)]
 pub struct InsertEmitCtx<'a> {
     /// Parent table being inserted into
@@ -166,8 +163,6 @@ pub struct InsertEmitCtx<'a> {
     pub halt_label: BranchOffset,
     /// Labels for loop control flow
     pub loop_labels: InsertLoopLabels,
-    /// Labels for key generation flow
-    pub key_labels: InsertKeyLabels,
 
     /// CDC table info
     pub cdc_table: Option<(usize, Arc<BTreeTable>)>,
@@ -219,10 +214,6 @@ impl<'a> InsertEmitCtx<'a> {
             stmt_epilogue: program.allocate_label(),
             select_exhausted: None,
         };
-        let key_labels = InsertKeyLabels {
-            key_ready_for_check: program.allocate_label(),
-            key_generation: program.allocate_label(),
-        };
         Ok(Self {
             table,
             idx_cursors,
@@ -234,7 +225,6 @@ impl<'a> InsertEmitCtx<'a> {
             cursor_id: 0, // set later in emit_source_emission
             halt_label: program.allocate_label(),
             loop_labels,
-            key_labels,
             cdc_table,
             num_values,
             autoincrement_meta: None,
@@ -651,20 +641,26 @@ pub fn translate_insert(
         DmlRowForm::UserFacing,
     );
 
-    if has_user_provided_rowid {
-        emit_check_for_user_provided_rowid(program, &insertion, &ctx);
-    }
-
-    program.preassign_label_to_next_insn(ctx.key_labels.key_generation);
-
-    if ctx.table.has_rowid
+    // A rowid that the statement gives must be an integer. A NULL rowid, or
+    // none, is replaced with a new one.
+    let generates_rowid = ctx.table.has_rowid
         && (insertion.generates_integer_primary_keys
-            || !matches!(insertion.key, InsertionKey::RowidAlias(_)))
-    {
-        emit_rowid_generation(program, &ctx, &insertion, resolver, is_mvcc)?;
-    }
-
-    program.preassign_label_to_next_insn(ctx.key_labels.key_ready_for_check);
+            || !matches!(insertion.key, InsertionKey::RowidAlias(_)));
+    Scope::new(program).run(Block::new(|cx, rowid_ready| -> Result<()> {
+        cx.run(Block::new(|cx, generate| {
+            if has_user_provided_rowid {
+                cx.run(CheckGivenRowid {
+                    rowid: insertion.rowid(),
+                    when_null: generate,
+                    then: rowid_ready,
+                });
+            }
+        }));
+        if generates_rowid {
+            emit_rowid_generation(cx, &ctx, &insertion, resolver, is_mvcc)?;
+        }
+        Ok(())
+    }))?;
 
     // For AUTOINCREMENT tables with an explicit rowid, record it before CHECK
     // constraints. SQLite advances sqlite_sequence even when INSERT OR IGNORE
@@ -741,9 +737,14 @@ pub fn translate_insert(
     let types_checked_first = insertion.has_generated_columns()
         || resolver.catalog.dialect.converts_values_before_not_null();
     if !types_checked_first {
-        emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
-            !column.is_generated() && !has_custom_type(column)
-        })?;
+        emit_notnulls(
+            &mut Scope::new(program),
+            &ctx,
+            &insertion,
+            resolver,
+            false,
+            |column| !column.is_generated() && !has_custom_type(column),
+        )?;
     }
     let value_sources = match ctx.table.is_strict {
         true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
@@ -774,9 +775,14 @@ pub fn translate_insert(
             table_reference: Arc::clone(type_check_table),
         });
     }
-    emit_notnulls(program, &ctx, &insertion, resolver, true, |column| {
-        !column.is_generated() && (types_checked_first || has_custom_type(column))
-    })?;
+    emit_notnulls(
+        &mut Scope::new(program),
+        &ctx,
+        &insertion,
+        resolver,
+        true,
+        |column| !column.is_generated() && (types_checked_first || has_custom_type(column)),
+    )?;
 
     if insertion.has_generated_columns() {
         compute_generated_columns(
@@ -799,7 +805,7 @@ pub fn translate_insert(
         }
 
         emit_notnulls(
-            program,
+            &mut Scope::new(program),
             &ctx,
             &insertion,
             resolver,
@@ -1304,33 +1310,6 @@ pub(crate) fn emit_remember_written_rowid(
     });
 }
 
-/// If the user provided an explicit rowid for this insert, we must validate that it is an Integer and non-null
-fn emit_check_for_user_provided_rowid(
-    program: &mut ProgramBuilder,
-    insertion: &Insertion,
-    ctx: &InsertEmitCtx,
-) {
-    let must_be_int_label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg: insertion.key_register(),
-        target_pc: must_be_int_label,
-    });
-
-    program.emit_insn(Insn::Goto {
-        target_pc: ctx.key_labels.key_generation,
-    });
-
-    program.preassign_label_to_next_insn(must_be_int_label);
-    program.emit_insn(Insn::MustBeInt {
-        reg: insertion.key_register(),
-        target_pc: None,
-    });
-
-    program.emit_insn(Insn::Goto {
-        target_pc: ctx.key_labels.key_ready_for_check,
-    });
-}
-
 fn emit_epilogue(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1555,8 +1534,9 @@ fn translate_rows_and_open_tables(
     Ok(())
 }
 
+/// Puts a new rowid in the rowid register of `insertion`.
 fn emit_rowid_generation(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
     resolver: &Resolver,
@@ -1577,7 +1557,7 @@ fn emit_rowid_generation(
                 ))
             })?;
         crate::translate::sequence::emit_disk_read_nextval(
-            program,
+            cx.seam_program(),
             resolver,
             NamespaceRef::root_of(ctx.namespace.database_id),
             &seq_name,
@@ -1586,70 +1566,18 @@ fn emit_rowid_generation(
         )?;
     } else if let Some(meta) = ctx.autoincrement_meta {
         if meta.trigger_inserts_into_table {
-            reload_autoincrement_state(program, meta);
+            reload_autoincrement_state(cx.seam_program(), meta);
         }
-        let r_max = program.alloc_register();
-
-        let dummy_reg = program.alloc_register();
-
-        program.emit_insn(Insn::NewRowid {
-            cursor: ctx.cursor_id,
-            rowid_reg: dummy_reg,
-            prev_largest_reg: r_max,
-        });
-
-        program.emit_insn(Insn::Copy {
-            src_reg: meta.r_seq,
-            dst_reg: insertion.key_register(),
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: meta.r_max_rowid,
-        });
-        program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: r_max,
-        });
-
-        let no_overflow_label = program.allocate_label();
-        let max_i64_reg = program.alloc_register();
-        program.emit_insn(Insn::Integer {
-            dest: max_i64_reg,
-            value: i64::MAX,
-        });
-        program.emit_insn(Insn::Ne {
-            lhs: insertion.key_register(),
-            rhs: max_i64_reg,
-            target_pc: no_overflow_label,
-            flags: Default::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: crate::error::SQLITE_FULL,
-            description: "database or disk is full".to_string(),
-            on_error: None,
-            description_reg: None,
-        });
-
-        program.preassign_label_to_next_insn(no_overflow_label);
-
-        program.emit_insn(Insn::AddImm {
-            register: insertion.key_register(),
-            value: 1,
-        });
-        program.emit_insn(Insn::Copy {
-            src_reg: insertion.key_register(),
-            dst_reg: meta.r_max_rowid,
-            extra_amount: 0,
+        cx.run(GenerateAutoincrementRowid {
+            cursor: ctx.table_cursor(),
+            rowid: insertion.rowid(),
+            sequence: Val::seam_from_register(meta.r_seq),
+            largest: Val::seam_from_register(meta.r_max_rowid),
         });
     } else {
-        program.emit_insn(Insn::NewRowid {
-            cursor: ctx.cursor_id,
-            rowid_reg: insertion.key_register(),
-            prev_largest_reg: 0,
+        cx.run(GenerateRowid {
+            cursor: ctx.table_cursor(),
+            rowid: insertion.rowid(),
         });
     }
     Ok(())
@@ -1834,7 +1762,7 @@ fn reload_autoincrement_state(program: &mut ProgramBuilder, meta: AutoincMeta) {
 }
 
 fn emit_notnulls(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
     resolver: &Resolver,
@@ -1866,40 +1794,22 @@ fn emit_notnulls(
 
         // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
         // or if the column has no default value, then the ABORT algorithm is used
+        let column_value = Val::seam_from_register(column_mapping.register);
         if on_replace {
             if let Some(default_expr) = column_mapping.column.default.as_ref() {
-                let skip_label = program.allocate_label();
-
-                program.emit_insn(Insn::NotNull {
-                    reg: column_mapping.register,
-                    target_pc: skip_label,
-                });
-
-                // Evaluate default expression into the column register.
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    default_expr,
-                    column_mapping.register,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-
                 // The statement-level Affinity insn already ran on the
                 // original (NULL) value, so the substituted default needs the
                 // column affinity applied here or index keys copied from this
                 // register keep the default's literal type (e.g. text '5' for
                 // an INT column) while MakeRecord converts the table row.
                 let affinity = column_mapping.column.affinity();
-                if !ctx.table.is_strict && affinity != Affinity::Blob {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: column_mapping.register,
-                        count: NonZeroUsize::MIN,
-                        affinities: affinity.aff_mask().to_string(),
-                    });
-                }
-
-                program.preassign_label_to_next_insn(skip_label);
+                cx.run(ReplaceNullWithDefault {
+                    value: column_value,
+                    default: default_expr,
+                    affinity: (!ctx.table.is_strict && affinity != Affinity::Blob)
+                        .then_some(affinity),
+                    resolver,
+                })?;
             }
             // OR REPLACE but no DEFAULT, fall through to ABORT behavior
         }
@@ -1913,28 +1823,24 @@ fn emit_notnulls(
             && resolver
                 .schema()
                 .column_has_decode(column_mapping.column, ctx.table.is_strict);
-        let check_reg = if has_decode {
-            let decoded_reg = program.alloc_register();
-            crate::translate::expr::emit_user_facing_column_value(
-                program,
-                column_mapping.register,
-                decoded_reg,
-                column_mapping.column,
-                ctx.table.is_strict,
+        let checked = if has_decode {
+            cx.run(UserFacingValue {
+                stored: column_value,
+                column: column_mapping.column,
+                is_strict: ctx.table.is_strict,
                 resolver,
-            )?;
-            decoded_reg
+            })?
         } else if is_key {
-            insertion.key_register()
+            insertion.rowid()
         } else {
-            column_mapping.register
+            column_value
         };
 
         // For IGNORE, skip to the next row if NULL
         if on_ignore {
-            program.emit_insn(Insn::IsNull {
-                reg: check_reg,
-                target_pc: ctx.loop_labels.row_done,
+            cx.run(LeaveWhenNull {
+                value: checked,
+                to: ctx.row_done(),
             });
         } else {
             let all_regs: Vec<Val> = insertion
@@ -1964,7 +1870,7 @@ fn emit_notnulls(
                 && table_has_custom_type
                 && resolver.catalog.dialect.constraint_errors_show_values())
             .then_some((resolver, ctx.table.as_ref()));
-            Scope::new(program).run(ConstraintHalt {
+            cx.run(ConstraintHalt {
                 failed: Failed::NotNull {
                     table: ctx.table.name.as_str(),
                     column: column_mapping
@@ -1972,7 +1878,7 @@ fn emit_notnulls(
                         .name
                         .as_deref()
                         .expect("Column name must be present"),
-                    value: Val::seam_from_register(check_reg),
+                    value: checked,
                     report: NotNullReport::Row {
                         values: all_regs,
                         names: all_names,
