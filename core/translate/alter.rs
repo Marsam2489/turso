@@ -1648,6 +1648,16 @@ pub fn translate_alter_table(
                         )
                     }
                 };
+            // The rewrite replaces each row of a WITHOUT ROWID table in place,
+            // which only works when the PRIMARY KEY values stay the same.
+            if rewrites_physical_layout
+                && !btree.has_rowid
+                && btree.columns()[column_index].primary_key()
+            {
+                return Err(LimboError::ParseError(format!(
+                    "cannot ALTER COLUMN \"{from}\": rewriting a PRIMARY KEY column of a WITHOUT ROWID table is not supported"
+                )));
+            }
             let is_making_column_generated = definition
                 .constraints
                 .iter()
@@ -2623,7 +2633,10 @@ fn emit_rewrite_table_rows(
 
         program.emit_insn(Insn::Insert {
             cursor: cursor_id,
-            key_reg: rowid,
+            // A WITHOUT ROWID table takes its key from the record. ALTER TABLE
+            // does not change the PRIMARY KEY values, so the new record
+            // replaces the old one.
+            key_reg: rowid.unwrap_or(record),
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags(0),
             table_name: table_name.clone(),
