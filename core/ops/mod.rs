@@ -26,6 +26,7 @@ pub mod state;
 pub mod statement;
 pub mod table_rows;
 pub mod table_storage;
+pub mod temp_store;
 mod val;
 pub mod validate;
 

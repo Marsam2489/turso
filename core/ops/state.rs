@@ -5,7 +5,7 @@
 //! across the calls of a subroutine. The handles are:
 //! - [`Flag`], with [`DeclareFlag`], [`SetFlag`], [`SkipWhenSet`],
 //!   [`SkipWhenTrue`] and [`LeaveWhenSet`];
-//! - [`Counter`], with [`InitLimit`], [`InitOffset`], [`SkipWhenLimitIsZero`]
+//! - [`Counter`], with [`DeclareCounter`], [`InitLimit`], [`InitOffset`], [`SkipWhenLimitIsZero`]
 //!   and [`SkipOffsetRow`];
 //! - [`PreviousKey`], with [`DeclareKey`], [`ForgetKey`], [`WhenKeyChanges`]
 //!   and [`RememberKey`].
@@ -44,6 +44,25 @@ impl Operation for EndSkip {
 
     fn lower(self, program: &mut ProgramBuilder) {
         program.preassign_label_to_next_insn(self.0.end);
+    }
+}
+
+/// Jumps over the part that follows when the statement ran the part before.
+/// So the part runs one time for each run of the statement.
+///
+/// Sites: the fill of the index of a FROM subquery, and a subquery that is
+/// not in FROM, when they do not read an outer row (`subquery.rs`).
+pub struct SkipAfterFirstRun;
+
+impl Operation for SkipAfterFirstRun {
+    type Output = Skip;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Skip {
+        let end = program.allocate_label();
+        program.emit_insn(Insn::Once {
+            target_pc_when_reentered: end,
+        });
+        Skip { end }
     }
 }
 
@@ -189,6 +208,26 @@ impl Counter {
     /// can only go down.
     pub fn seam_from_register(reg: usize) -> Self {
         Self { reg }
+    }
+
+    /// The register of the counter, for the lowering of an operation in
+    /// another file of this folder.
+    pub(super) fn reg(self) -> usize {
+        self.reg
+    }
+}
+
+/// Gives a new counter. It has no value until an [`InitLimit`] or an
+/// [`InitOffset`] runs.
+pub struct DeclareCounter;
+
+impl Operation for DeclareCounter {
+    type Output = Counter;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Counter {
+        Counter {
+            reg: program.alloc_register(),
+        }
     }
 }
 
