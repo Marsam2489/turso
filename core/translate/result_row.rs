@@ -1,8 +1,7 @@
 use crate::ops::{
-    row_write::Target,
     sink::SendRow,
     slot::{CountRow, Counter, SkipRow},
-    Scope, Vals,
+    Scope, Target, Vals,
 };
 use crate::{
     vdbe::{builder::ProgramBuilder, insn::Insn, BranchOffset},

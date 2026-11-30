@@ -6,9 +6,9 @@ use crate::{
     function::AggFunc,
     ops::{
         aggregate::{AccumulatorStep, AggregateFinal, AggregateRowStep, BestRow, Duplicate},
-        state::{Counter, EndSkip, Place, SkipOffsetRow, SkipWhenTrue},
+        state::{Counter, EndSkip, SkipOffsetRow, SkipWhenTrue},
         subroutine::{Call, Sub},
-        Scope, Val, Vals,
+        Scope, Target, Val, Vals,
     },
     schema::Table,
     translate::collate::CollationSeq,
@@ -113,7 +113,7 @@ pub fn emit_ungrouped_aggregation<'a>(
     if let Some(offset_reg) = t_ctx.reg_offset {
         Scope::new(program).run(SkipOffsetRow {
             offset: Counter::seam_from_register(offset_reg),
-            to: Place::seam_from_label(end_label),
+            to: Target::seam_from_label(end_label),
         });
     }
 

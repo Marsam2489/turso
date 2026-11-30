@@ -4,9 +4,9 @@ use crate::namespace::NamespaceRef;
 use crate::ops::row_write::{
     CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, FireActions, FireFkActions,
     FireTriggers, FkStep, ForeignKeysOnDelete, IndexKey, IndexLookupForm, KeyOf, NullKey, OnIgnore,
-    ParentLookup, PrepareActions, RowImage, RowidOf, SeekForm, SeekRow, Target, Via,
+    ParentLookup, PrepareActions, RowImage, RowidOf, SeekForm, SeekRow, Via,
 };
-use crate::ops::{OpenCursor, Scope, Val};
+use crate::ops::{OpenCursor, Scope, Target, Val};
 use crate::{
     emit_explain,
     schema::{BTreeTable, ColumnLayout, ForeignKey, ResolvedFkRef},

@@ -4,13 +4,16 @@
 //! its lowering. [`Eval`] is the entry to it for code that works with
 //! handles. The paths in the comments are relative to `core/translate/`.
 
-use super::{val::Val, Operation};
+use super::{target::Target, val::Val, Operation};
 use crate::{
     ast,
     security::permission::PermissionDenied,
     translate::{
         emitter::Resolver,
-        expr::{translate_expr, translate_expr_no_constant_opt, NoConstantOptReason},
+        expr::{
+            translate_condition_expr, translate_expr, translate_expr_no_constant_opt,
+            ConditionMetadata, NoConstantOptReason,
+        },
         plan::TableReferences,
     },
     vdbe::{builder::ProgramBuilder, insn::Insn},
@@ -89,5 +92,45 @@ impl Operation for RequireTrue {
             }
         }
         program.preassign_label_to_next_insn(passed);
+    }
+}
+
+/// Jumps to `to` unless the condition is true. A condition that is NULL is
+/// not true. The program continues after this operation when the condition
+/// is true.
+///
+/// `tables` are the tables that the columns of the condition name. The
+/// condition must be bound.
+///
+/// Sites: each test "this row passes" of the row loops (`main_loop/`): a
+/// term of WHERE or ON, the filter of row-level security, the WHERE of a
+/// partial automatic index, the residual terms of a multi-index branch, and
+/// the copied WHERE of the second read of a RIGHT JOIN.
+pub struct JumpUnless<'a, 'r, 's> {
+    pub condition: &'a ast::Expr,
+    pub tables: &'a TableReferences,
+    pub resolver: &'r Resolver<'s>,
+    pub to: Target,
+}
+
+impl Operation for JumpUnless<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let passed = program.allocate_label();
+        translate_condition_expr(
+            program,
+            self.tables,
+            self.condition,
+            ConditionMetadata {
+                jump_if_condition_is_true: false,
+                jump_target_when_true: passed,
+                jump_target_when_false: self.to.label,
+                jump_target_when_null: self.to.label,
+            },
+            self.resolver,
+        )?;
+        program.preassign_label_to_next_insn(passed);
+        Ok(())
     }
 }

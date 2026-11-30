@@ -17,6 +17,7 @@
 //! The paths in the comments are relative to `core/translate/`.
 
 use super::{
+    target::Target,
     val::{Val, Vals},
     Operation,
 };
@@ -63,38 +64,6 @@ impl Operation for SkipAfterFirstRun {
             target_pc_when_reentered: end,
         });
         Skip { end }
-    }
-}
-
-/// A place of the program that hand-written code owns and that a test of
-/// this file jumps to.
-#[derive(Debug, Clone, Copy)]
-pub struct Place {
-    label: BranchOffset,
-}
-
-impl Place {
-    /// A seam of the migration: the handle of a label that hand-written
-    /// code allocated and places. Sites: the end of GROUP BY and the end of
-    /// an aggregate query without GROUP BY, which the code that emits a
-    /// result row also jumps to.
-    ///
-    /// Count the uses with `rg 'seam_from_label'`. The count can only go
-    /// down.
-    pub fn seam_from_label(label: BranchOffset) -> Self {
-        Self { label }
-    }
-
-    /// The place of a label that the lowering of an operation in another
-    /// file of this folder owns.
-    pub(super) fn from_label(label: BranchOffset) -> Self {
-        Self { label }
-    }
-
-    /// The label of the place, for the lowering of an operation in another
-    /// file of this folder.
-    pub(super) fn label(self) -> BranchOffset {
-        self.label
     }
 }
 
@@ -165,7 +134,7 @@ impl Operation for SkipWhenSet {
 /// (`group_by.rs`).
 pub struct LeaveWhenSet {
     pub flag: Flag,
-    pub to: Place,
+    pub to: Target,
 }
 
 impl Operation for LeaveWhenSet {
@@ -398,7 +367,7 @@ impl Operation for SkipWhenLimitIsZero {
 /// (`aggregation.rs`).
 pub struct SkipOffsetRow {
     pub offset: Counter,
-    pub to: Place,
+    pub to: Target,
 }
 
 impl Operation for SkipOffsetRow {

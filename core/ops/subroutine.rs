@@ -65,6 +65,27 @@ impl Operation for DeclareSub {
     }
 }
 
+/// Forgets the caller of the subroutine. A [`ReturnOrContinue`] that the
+/// program reaches after this, without a [`Call`], continues after the
+/// body.
+///
+/// For a body of [`Entry::RunsInPlaceFirst`] whose statement part can run
+/// more than once, so that a run does not return to a caller of the run
+/// before. Sites: the row body of a RIGHT or FULL JOIN, which a correlated
+/// subquery can run again (`main_loop/init.rs`).
+pub struct ForgetCaller(pub Sub);
+
+impl Operation for ForgetCaller {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Null {
+            dest: self.0.return_reg,
+            dest_end: None,
+        });
+    }
+}
+
 /// Runs the subroutine and continues after this operation when it returns.
 pub struct Call(pub Sub);
 

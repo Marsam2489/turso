@@ -24,7 +24,7 @@
 //! - [`InsertIndexEntry`] and [`DeleteIndexEntry`];
 //! - [`ProbeUniqueIndex`] and [`ProbeRowid`], which look for another row with
 //!   a key and start the part of the program that resolves the conflict.
-//!   The site emits that part, with [`ConstraintHalt`], [`Jump`] or its own
+//!   The site emits that part, with [`ConstraintHalt`], [`Jump`](super::target::Jump) or its own
 //!   delete of the other row, and ends it with [`EndConflict`];
 //! - [`SeekRow`], which puts the table cursor on a row again;
 //! - [`ParentLookup`] and [`ChildrenWithKey`], the two lookups of a foreign
@@ -38,6 +38,7 @@
 //!   row and write it.
 
 use super::{
+    target::Target,
     val::{OpenCursor, Val, Vals},
     Operation,
 };
@@ -722,39 +723,6 @@ impl Operation for DeleteIndexEntry {
             num_regs: self.key.columns + 1,
             cursor_id: self.cursor.cursor,
             raise_error_if_no_matching_entry: true,
-        });
-    }
-}
-
-/// A place of the statement that an operation can jump to.
-#[derive(Debug, Clone, Copy)]
-pub struct Target {
-    pub(super) label: BranchOffset,
-}
-
-impl Target {
-    /// A seam of the migration: the handle of a label that hand-written code
-    /// allocated and places. The statements that write rows own the labels
-    /// "this row is done" and "skip this row", and the labels of the UPSERT
-    /// handlers.
-    ///
-    /// Count the uses with `rg 'seam_from_label'`. The count can only go
-    /// down.
-    pub fn seam_from_label(label: BranchOffset) -> Self {
-        Self { label }
-    }
-}
-
-/// Jumps to a place of the statement. Sites: the arms of a conflict that
-/// leave the row: IGNORE, DO NOTHING, and the jump to an UPSERT handler.
-pub struct Jump(pub Target);
-
-impl Operation for Jump {
-    type Output = ();
-
-    fn lower(self, program: &mut ProgramBuilder) {
-        program.emit_insn(Insn::Goto {
-            target_pc: self.0.label,
         });
     }
 }

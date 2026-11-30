@@ -1,7 +1,7 @@
 use crate::ops::{
     coroutine::{BeginCoroutine, BeginRows, Co, EndCoroutine, EndRows, KeepRow, YieldRow},
-    state::{Counter, Place, SkipOffsetRow},
-    Scope, Vals,
+    state::{Counter, SkipOffsetRow},
+    Scope, Target, Vals,
 };
 use crate::translate::emitter::TranslateCtx;
 use crate::translate::expr::{translate_expr_no_constant_opt, NoConstantOptReason};
@@ -57,7 +57,7 @@ fn emit_values_when_single_row(
     t_ctx: &mut TranslateCtx,
 ) -> Result<usize> {
     let end_label = program.allocate_label();
-    skip_offset_row(program, t_ctx, Place::seam_from_label(end_label));
+    skip_offset_row(program, t_ctx, Target::seam_from_label(end_label));
     let first_row = &plan.values[0];
     let row_len = first_row.len();
     let start_reg = if let Some(reg) = t_ctx.reg_result_cols_start {
@@ -98,7 +98,7 @@ fn emit_toplevel_values(
     let end_label = program.allocate_label();
     let rows = Scope::new(program).run(BeginRows {
         from: producer,
-        end: Place::seam_from_label(end_label),
+        end: Target::seam_from_label(end_label),
     });
     skip_offset_row(program, t_ctx, rows.next_row());
     let row_len = plan.values[0].len();
@@ -119,7 +119,7 @@ fn emit_toplevel_values(
 
 /// Counts the current row against the OFFSET of the query, if it has one.
 /// A row that the OFFSET skips continues at `to`.
-fn skip_offset_row(program: &mut ProgramBuilder, t_ctx: &TranslateCtx, to: Place) {
+fn skip_offset_row(program: &mut ProgramBuilder, t_ctx: &TranslateCtx, to: Target) {
     if let Some(offset_reg) = t_ctx.reg_offset {
         Scope::new(program).run(SkipOffsetRow {
             offset: Counter::seam_from_register(offset_reg),

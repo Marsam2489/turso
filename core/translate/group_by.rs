@@ -25,11 +25,11 @@ use crate::{
     ops::{
         aggregate::{AggregateRowStep, BestRow, DeclareBareColumnRows, Duplicate},
         state::{
-            DeclareFlag, DeclareKey, EndSkip, Flag, ForgetKey, LeaveWhenSet, Place, PreviousKey,
+            DeclareFlag, DeclareKey, EndSkip, Flag, ForgetKey, LeaveWhenSet, PreviousKey,
             RememberKey, SetFlag, SkipWhenSet, SkipWhenTrue, WhenKeyChanges,
         },
         subroutine::{BeginSub, Call, DeclareSub, Entry, Return, Sub},
-        Scope, Val, Vals,
+        Scope, Target, Val, Vals,
     },
     schema::PseudoCursorType,
     translate::collate::CollationSeq,
@@ -731,7 +731,7 @@ pub fn group_by_process_single_group(
     program.add_comment(program.offset(), "check abort flag");
     Scope::new(program).run(LeaveWhenSet {
         flag: registers.abort,
-        to: Place::seam_from_label(labels.label_group_by_end),
+        to: Target::seam_from_label(labels.label_group_by_end),
     });
 
     program.add_comment(program.offset(), "goto clear accumulator subroutine");

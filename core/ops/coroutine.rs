@@ -9,7 +9,7 @@
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{state::Place, val::Vals, Operation};
+use super::{target::Target, val::Vals, Operation};
 use crate::{
     translate::plan::QueryDestination,
     turso_assert_eq,
@@ -92,6 +92,55 @@ pub struct Producer {
     start: BranchOffset,
 }
 
+impl Producer {
+    /// A seam of the migration: the coroutine that a query destination
+    /// names, or `None` when the destination is not a coroutine. The plan
+    /// keeps the coroutine of a FROM subquery in this form (see
+    /// [`CoDefinition::destination`]). Sites: the loop over the rows of a
+    /// FROM subquery (`main_loop/open.rs`).
+    ///
+    /// Count the uses with `rg 'Producer::seam_from_destination'`. The
+    /// count can only go down.
+    pub fn seam_from_destination(destination: &QueryDestination) -> Option<Self> {
+        match destination {
+            QueryDestination::CoroutineYield {
+                yield_reg,
+                coroutine_implementation_start,
+            } => Some(Self {
+                co: Co {
+                    yield_reg: *yield_reg,
+                },
+                start: *coroutine_implementation_start,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Starts the coroutine from its first row, and reads a row at `head`.
+    /// The read jumps to `end` when the coroutine has no more row. A jump
+    /// to `head` reads the next row.
+    pub(super) fn read_rows(
+        self,
+        program: &mut ProgramBuilder,
+        head: BranchOffset,
+        end: BranchOffset,
+    ) {
+        program.emit_insn(Insn::InitCoroutine {
+            yield_reg: self.co.yield_reg,
+            // This instruction is not a definition: it does not jump.
+            jump_on_definition: BranchOffset::Offset(0),
+            start_offset: self.start,
+        });
+        program.preassign_label_to_next_insn(head);
+        program.emit_insn(Insn::Yield {
+            yield_reg: self.co.yield_reg,
+            end_offset: end,
+            subtype_clear_start_reg: 0,
+            subtype_clear_count: 0,
+        });
+    }
+}
+
 /// Ends the body of the coroutine. A reader that gets no more row leaves
 /// its loop.
 pub struct EndCoroutine(pub CoDefinition);
@@ -144,8 +193,10 @@ pub struct RowLoop {
 impl RowLoop {
     /// The place that ends the current turn of the loop and asks for the
     /// next row.
-    pub fn next_row(&self) -> Place {
-        Place::from_label(self.next_row)
+    pub fn next_row(&self) -> Target {
+        Target {
+            label: self.next_row,
+        }
     }
 }
 
@@ -159,28 +210,15 @@ impl RowLoop {
 /// Sites: the rows of a VALUES list with more than one row (`values.rs`).
 pub struct BeginRows {
     pub from: Producer,
-    pub end: Place,
+    pub end: Target,
 }
 
 impl Operation for BeginRows {
     type Output = RowLoop;
 
     fn lower(self, program: &mut ProgramBuilder) -> RowLoop {
-        let Producer { co, start } = self.from;
-        program.emit_insn(Insn::InitCoroutine {
-            yield_reg: co.yield_reg,
-            // This instruction is not a definition: it does not jump.
-            jump_on_definition: BranchOffset::Offset(0),
-            start_offset: start,
-        });
         let head = program.allocate_label();
-        program.preassign_label_to_next_insn(head);
-        program.emit_insn(Insn::Yield {
-            yield_reg: co.yield_reg,
-            end_offset: self.end.label(),
-            subtype_clear_start_reg: 0,
-            subtype_clear_count: 0,
-        });
+        self.from.read_rows(program, head, self.end.label);
         RowLoop {
             head,
             next_row: program.allocate_label(),

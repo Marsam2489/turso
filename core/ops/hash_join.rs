@@ -7,7 +7,7 @@
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{state::Place, val::OpenCursor, Operation};
+use super::{target::Target, val::OpenCursor, Operation};
 use crate::vdbe::{builder::ProgramBuilder, insn::Insn, BranchOffset};
 
 /// The build side of a hash join: its hash table, and the places that a
@@ -114,7 +114,7 @@ impl Operation for BeginUnmatchedBuildRows {
 /// hand-written code that tests the conditions of the row jumps to it.
 pub struct EndUnmatchedBuildRows {
     pub rows: UnmatchedBuildRows,
-    pub next_row: Place,
+    pub next_row: Target,
 }
 
 impl Operation for EndUnmatchedBuildRows {
@@ -126,7 +126,7 @@ impl Operation for EndUnmatchedBuildRows {
             loop_start,
             done,
         } = self.rows;
-        program.preassign_label_to_next_insn(self.next_row.label());
+        program.preassign_label_to_next_insn(self.next_row.label);
         program.emit_insn(Insn::HashNextUnmatched {
             hash_table_id: build.hash_table,
             dest_reg: build.entry_rowid,

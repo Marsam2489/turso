@@ -8,12 +8,12 @@ use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow, ConstraintHalt,
     ConvertKey, CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EndConflict, EndGuard,
     EntryRowid, Failed, FireActions, FireTriggers, ForeignKeysOnDelete, FoundRowid, InIndex,
-    IndexKey, IndexRecord, InsertIndexEntry, Jump, Key, KeyOf, Membership, NotNullReport, OldRow,
+    IndexKey, IndexRecord, InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow,
     OnError, OnIgnore, PlainRecord, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace,
     RowImage, RowRecord, RowSource, RowidAliasValue, RowidOf, RowidOfCursor, RowidReport, SeekForm,
-    SeekRow, SkipUnlessMember, SkipUnlessRow, Target, WriteRow,
+    SeekRow, SkipUnlessMember, SkipUnlessRow, WriteRow,
 };
-use crate::ops::{DeclareVal, NewVal, OpenCursor, Scope, Val, Vals, Value};
+use crate::ops::{DeclareVal, Jump, NewVal, OpenCursor, Scope, Target, Val, Vals, Value};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::plan::ColumnMask;
@@ -58,7 +58,6 @@ use crate::{
         affinity::Affinity,
         builder::{CursorKey, DmlColumnContext, DmlRowForm},
         insn::{Insn, RegisterOrLiteral},
-        BranchOffset,
     },
     CaptureDataChangesExt, Connection, HashSet, Result, MAIN_DB_ID,
 };
@@ -576,14 +575,14 @@ fn emit_notnull_constraint_check(
     table_column: &Column,
     table_name: &str,
     or_conflict: ResolveType,
-    skip_row_label: BranchOffset,
+    skip_row: Target,
     resolver: &Resolver,
 ) -> crate::Result<()> {
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
                 reg: target_reg,
-                target_pc: skip_row_label,
+                target_pc: skip_row.seam_to_label(),
             });
         }
         ResolveType::Replace => {
@@ -728,7 +727,7 @@ fn emit_update_column_values<'a>(
     column_ctx: &UpdateColumnCtx<'_>,
     t_ctx: &mut TranslateCtx<'a>,
     skip_set_clauses: bool,
-    skip_row_label: BranchOffset,
+    skip_row: Target,
     skip_notnull_checks: bool,
 ) -> crate::Result<bool> {
     let mut table_column_was_read = false;
@@ -797,7 +796,7 @@ fn emit_update_column_values<'a>(
                             table_column,
                             column_ctx.table_name(),
                             notnull_conflict_resolution(program, table_column),
-                            skip_row_label,
+                            skip_row,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -865,7 +864,7 @@ fn emit_update_column_values<'a>(
                             table_column,
                             column_ctx.table_name(),
                             notnull_conflict_resolution(program, table_column),
-                            skip_row_label,
+                            skip_row,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -983,7 +982,7 @@ fn emit_deferred_notnull_checks<'a>(
     table_references: &mut TableReferences,
     target_table: &Arc<JoinedTable>,
     column_ctx: &UpdateColumnCtx<'_>,
-    skip_row_label: BranchOffset,
+    skip_row: Target,
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
 ) -> crate::Result<()> {
@@ -1002,7 +1001,7 @@ fn emit_deferred_notnull_checks<'a>(
             table_column,
             column_ctx.table_name(),
             notnull_conflict_resolution(program, table_column),
-            skip_row_label,
+            skip_row,
             &t_ctx.resolver,
         )?;
     }
@@ -1067,14 +1066,12 @@ fn emit_update_insns<'a>(
     let table_cursor = OpenCursor::seam_from_cursor_id(target_table_cursor_id);
     let or_conflict = program.resolve_type;
     let internal_id = target_table.internal_id;
-    // Copy loop labels early to avoid borrow conflicts with mutable t_ctx borrow later
-    let loop_labels = *t_ctx
-        .labels_main_loop
+    // The place that skips to the next row on conflict (for IGNORE mode)
+    let skip_row = t_ctx
+        .main_loops
         .first()
-        .expect("loop labels to exist");
-    // Label to skip to the next row on conflict (for IGNORE mode)
-    let skip_row_label = loop_labels.next;
-    let skip_row = Target::seam_from_label(skip_row_label);
+        .expect("the loop of the table to exist")
+        .next();
     let access_table = table_references
         .joined_tables()
         .first()
@@ -1352,7 +1349,7 @@ fn emit_update_insns<'a>(
         &column_ctx,
         t_ctx,
         skip_set_clauses,
-        skip_row_label,
+        skip_row,
         has_before_triggers || notnull_checks_follow_type_check,
     )?;
 
@@ -1537,7 +1534,7 @@ fn emit_update_insns<'a>(
             &column_ctx,
             t_ctx,
             skip_set_clauses,
-            skip_row_label,
+            skip_row,
             false,
         )?;
 
@@ -1550,7 +1547,7 @@ fn emit_update_insns<'a>(
             table_references,
             &target_table,
             &column_ctx,
-            skip_row_label,
+            skip_row,
             t_ctx,
             |column| !column.is_generated(),
         )?;
@@ -1597,7 +1594,7 @@ fn emit_update_insns<'a>(
                 table_references,
                 &target_table,
                 &column_ctx,
-                skip_row_label,
+                skip_row,
                 t_ctx,
                 |column| !column.is_generated(),
             )?;
@@ -1666,7 +1663,7 @@ fn emit_update_insns<'a>(
         table_references,
         &target_table,
         &column_ctx,
-        skip_row_label,
+        skip_row,
         t_ctx,
         |column| column.is_generated() && !computes_generated_columns_after_encode,
     )?;
@@ -1777,7 +1774,7 @@ fn emit_update_insns<'a>(
                     table_references,
                     &target_table,
                     &column_ctx,
-                    skip_row_label,
+                    skip_row,
                     t_ctx,
                     Column::is_generated,
                 )?;
@@ -1848,7 +1845,7 @@ fn emit_update_insns<'a>(
                 connection,
                 or_conflict,
                 check_halt_on_error,
-                skip_row_label,
+                skip_row.seam_to_label(),
                 Some(&check_constraint_tables),
             )?;
         }

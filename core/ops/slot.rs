@@ -5,7 +5,7 @@
 //! here set it before the loop and test it for each row. The paths in the
 //! comments are relative to `core/translate/`.
 
-use super::{row_write::Target, Operation};
+use super::{target::Target, Operation};
 use crate::{
     ast::{Expr, Literal},
     translate::{

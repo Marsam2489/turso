@@ -2,8 +2,7 @@ use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ops::{
     hash_join::{BeginUnmatchedBuildRows, BuildSide, EndUnmatchedBuildRows},
-    state::Place,
-    OpenCursor, Scope,
+    OpenCursor, Scope, Target,
 };
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
@@ -274,13 +273,9 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 )
             };
 
-        let build_loop_start = planner.program.allocate_label();
-        let build_loop_end = planner.program.allocate_label();
-        let skip_to_next = planner.program.allocate_label();
-        let label_hash_build_end = planner.program.allocate_label();
-        planner.program.emit_insn(Insn::Once {
-            target_pc_when_reentered: label_hash_build_end,
-        });
+        let build_loop = Scope::new(planner.program).run(DeclareLoop);
+        let skip_to_next = build_loop.next();
+        let build_once = Scope::new(planner.program).run(SkipAfterFirstRun);
 
         if !config.uses_materialized_keys_and_payload {
             planner.program.emit_insn(Insn::OpenRead {
@@ -290,20 +285,20 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             });
         }
 
-        planner.program.emit_insn(Insn::Rewind {
-            cursor_id: build_iter_cursor_id,
-            pc_if_empty: build_loop_end,
-        });
+        let build_loop = Scope::new(planner.program).run(BeginLoop {
+            of: build_loop,
+            rows: Rows::Scan {
+                cursor: OpenCursor::seam_from_cursor_id(build_iter_cursor_id),
+                direction: IterationDirection::Forwards,
+                counted_as: Steps::Search,
+            },
+        })?;
 
         if !config.uses_materialized_keys_and_payload {
             planner
                 .program
                 .set_table_cursor_override(build_table.internal_id, planner.hash_build_cursor_id);
         }
-
-        planner
-            .program
-            .preassign_label_to_next_insn(build_loop_start);
 
         if let (Some(rowid_reg), Some(input_cursor_id)) =
             (build_rowid_reg, config.materialized_cursor_id)
@@ -314,7 +309,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             planner.program.emit_insn(Insn::SeekRowid {
                 cursor_id: planner.hash_build_cursor_id,
                 src_reg: rowid_reg,
-                target_pc: skip_to_next,
+                target_pc: skip_to_next.seam_to_label(),
             });
         }
 
@@ -464,15 +459,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             payload_info.use_bloom_filter = true;
         }
 
-        planner.program.preassign_label_to_next_insn(skip_to_next);
-        planner.program.emit_insn(Insn::Next {
-            cursor_id: build_iter_cursor_id,
-            pc_if_next: build_loop_start,
-            fullscan: false,
-            is_index: false,
-        });
-
-        planner.program.preassign_label_to_next_insn(build_loop_end);
+        Scope::new(planner.program).run(EndLoop(build_loop));
         planner.program.emit_insn(Insn::HashBuildFinalize {
             hash_table_id: planner.hash_table_id,
         });
@@ -480,9 +467,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             .program
             .record_hash_build_signature(planner.hash_table_id, config.signature);
 
-        planner
-            .program
-            .preassign_label_to_next_insn(label_hash_build_end);
+        Scope::new(planner.program).run(EndSkip(build_once));
         Ok(payload_info)
     }
 }
@@ -541,9 +526,9 @@ struct ProbeSetupState {
     payload_info: HashBuildPayloadInfo,
     payload_dest_reg: Option<usize>,
     match_reg: usize,
-    hash_probe_miss_label: BranchOffset,
-    match_found_label: BranchOffset,
-    hash_next_label: BranchOffset,
+    hash_probe_miss_label: Target,
+    match_found_label: Target,
+    hash_next_label: Target,
     probe_rowid_reg: Option<usize>,
     key_start_reg: usize,
     num_keys: usize,
@@ -563,9 +548,7 @@ pub(super) struct HashProbeSetupEmitter<'a, 'plan> {
     hash_join_op: &'a HashJoinOp,
     mode: &'a OperationMode,
     probe_cursor_id: CursorID,
-    loop_start: BranchOffset,
-    loop_end: BranchOffset,
-    next: BranchOffset,
+    row_loop: RowLoop,
     live_table_ids: &'a HashSet<TableInternalId>,
 }
 
@@ -580,9 +563,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         hash_join_op: &'a HashJoinOp,
         mode: &'a OperationMode,
         probe_cursor_id: CursorID,
-        loop_start: BranchOffset,
-        loop_end: BranchOffset,
-        next: BranchOffset,
+        row_loop: RowLoop,
         live_table_ids: &'a HashSet<TableInternalId>,
     ) -> Self {
         Self {
@@ -594,9 +575,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             hash_join_op,
             mode,
             probe_cursor_id,
-            loop_start,
-            loop_end,
-            next,
+            row_loop,
             live_table_ids,
         }
     }
@@ -669,11 +648,14 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         self.program
             .emit_insn(Insn::HashProbeInit { hash_table_id });
 
-        self.program.emit_insn(Insn::Rewind {
-            cursor_id: self.probe_cursor_id,
-            pc_if_empty: self.loop_end,
-        });
-        self.program.preassign_label_to_next_insn(self.loop_start);
+        self.row_loop = Scope::new(self.program).run(BeginLoop {
+            of: self.row_loop,
+            rows: Rows::Scan {
+                cursor: OpenCursor::seam_from_cursor_id(self.probe_cursor_id),
+                direction: IterationDirection::Forwards,
+                counted_as: Steps::Search,
+            },
+        })?;
 
         let probe_key_start_reg = self.program.alloc_registers(num_keys);
         for (idx, join_key) in self.hash_join_op.join_keys.iter().enumerate() {
@@ -698,7 +680,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         if payload_info.use_bloom_filter && self.hash_join_op.join_type != HashJoinType::FullOuter {
             self.program.emit_insn(Insn::Filter {
                 cursor_id: payload_info.bloom_filter_cursor_id,
-                target_pc: self.next,
+                target_pc: self.row_loop.next().seam_to_label(),
                 key_reg: probe_key_start_reg,
                 num_keys,
             });
@@ -714,17 +696,17 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         if matches!(self.hash_join_op.join_type, HashJoinType::FullOuter) {
             let probe_table_idx = self.hash_join_op.probe_table_idx;
             if let Some(lj_meta) = self.t_ctx.meta_left_joins[probe_table_idx].as_ref() {
-                self.program.emit_insn(Insn::Integer {
-                    value: 0,
-                    dest: lj_meta.reg_match_flag,
+                Scope::new(self.program).run(SetFlag {
+                    flag: lj_meta.matched,
+                    to: false,
                 });
             }
         }
 
         let hash_probe_miss_label = if self.hash_join_op.join_type == HashJoinType::FullOuter {
-            self.program.allocate_label()
+            Scope::new(self.program).run(NewTarget)
         } else {
-            self.next
+            self.row_loop.next()
         };
 
         let (probe_rowid_reg, grace_flag_reg) = {
@@ -748,8 +730,8 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             key_start_reg: to_u32(probe_key_start_reg),
             num_keys: to_u32(num_keys),
             dest_reg: to_u32(match_reg),
-            target_pc: hash_probe_miss_label,
-            deferred_target_pc: self.next,
+            target_pc: hash_probe_miss_label.seam_to_label(),
+            deferred_target_pc: self.row_loop.next().seam_to_label(),
             payload_dest_reg: payload_dest_reg.map(to_u32),
             num_payload: to_u32(num_payload),
             // Main probe loop always carries the probe rowid so spilled build
@@ -757,9 +739,9 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             probe_rowid_reg: probe_rowid_reg.map(to_u32),
         });
 
-        let match_found_label = self.program.allocate_label();
-        self.program.preassign_label_to_next_insn(match_found_label);
-        let hash_next_label = self.program.allocate_label();
+        let match_found_label = Scope::new(self.program).run(NewTarget);
+        Scope::new(self.program).run(PlaceTarget(match_found_label));
+        let hash_next_label = Scope::new(self.program).run(NewTarget);
 
         Ok(ProbeSetupState {
             build_table_cursor_id,
@@ -809,7 +791,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                 payload_columns: payload_info.payload_columns,
                 build_table_cursor_id,
                 join_type: self.hash_join_op.join_type,
-                inner_loop_gosub_reg: None,
+                inner_loops: None,
                 probe_rowid_reg,
                 key_start_reg,
                 num_keys,
@@ -879,23 +861,25 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             self.program.emit_insn(Insn::SeekRowid {
                 cursor_id: build_table_cursor_id,
                 src_reg: match_reg,
-                target_pc: hash_next_label,
+                target_pc: hash_next_label.seam_to_label(),
             });
         }
 
         Ok(())
     }
 
-    pub(super) fn emit(mut self) -> Result<()> {
+    /// Emits the start of the probe loop and gives the started loop.
+    pub(super) fn emit(mut self) -> Result<RowLoop> {
         let prepared = self.prepare_build()?;
         let state = self.emit_probe(prepared)?;
-        self.install_context(state)
+        self.install_context(state)?;
+        Ok(self.row_loop)
     }
 }
 
 struct ProbeCloseState {
-    label_next_probe_row: BranchOffset,
-    semi_anti_next_anchor: Option<BranchOffset>,
+    label_next_probe_row: Target,
+    semi_anti_next_anchor: Option<Target>,
 }
 
 /// Result of emitting hash-join probe teardown.
@@ -903,7 +887,7 @@ pub(super) struct HashProbeCloseOutcome {
     /// Preassigned label anchored at the point semi/anti-join `label_next_outer`
     /// labels should target. Callers link their labels to it via
     /// `ProgramBuilder::link_label_to_other_label`.
-    pub semi_anti_next_anchor: Option<BranchOffset>,
+    pub semi_anti_next_anchor: Option<Target>,
 }
 
 /// Close-loop path of a hash-join probe.
@@ -949,23 +933,20 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
         let num_payload = self.hash_ctx.payload_columns.len();
         let check_outer_label = self.hash_ctx.labels.check_outer;
         let join_type = self.hash_ctx.join_type;
-        let inner_loop_gosub_reg = self.hash_ctx.inner_loop_gosub_reg;
+        let inner_loops = self.hash_ctx.inner_loops;
         let inner_loop_return_label = self.hash_ctx.labels.inner_loop_return;
         let inner_loop_skip_label = self.hash_ctx.labels.inner_loop_skip;
-        let label_next_probe_row = self.program.allocate_label();
-        let mut semi_anti_next_anchor: Option<BranchOffset> = None;
+        let label_next_probe_row = Scope::new(self.program).run(NewTarget);
+        let mut semi_anti_next_anchor: Option<Target> = None;
 
-        if let Some(gosub_reg) = inner_loop_gosub_reg {
+        if let Some(inner_loops) = inner_loops {
             let return_anchor = inner_loop_return_label
                 .expect("hash inner-loop subroutine must have a return label");
-            self.program.preassign_label_to_next_insn(return_anchor);
+            Scope::new(self.program).run(PlaceTarget(return_anchor));
             semi_anti_next_anchor = Some(return_anchor);
-            self.program.emit_insn(Insn::Return {
-                return_reg: gosub_reg,
-                can_fallthrough: false,
-            });
+            Scope::new(self.program).run(Return(inner_loops));
             if let Some(skip_label) = inner_loop_skip_label {
-                self.program.preassign_label_to_next_insn(skip_label);
+                Scope::new(self.program).run(PlaceTarget(skip_label));
             }
         }
 
@@ -975,7 +956,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
             label_next_probe_row
         };
 
-        self.program.preassign_label_to_next_insn(hash_next_label);
+        Scope::new(self.program).run(PlaceTarget(hash_next_label));
         if semi_anti_next_anchor.is_none() {
             semi_anti_next_anchor = Some(hash_next_label);
         }
@@ -984,7 +965,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
         // HashNext (which has a different miss target). This lets the inner body
         // be shared between the main probe loop and the grace loop.
         if let Some(grace_flag_reg) = self.hash_ctx.grace_flag_reg {
-            let grace_hash_next_label = self.program.allocate_label();
+            let grace_hash_next_label = Scope::new(self.program).run(NewTarget);
             // Store in hash_ctx for the grace loop emitter to resolve later.
             let build_table_idx = self.hash_join_op.build_table_idx;
             if let Some(ctx) = self.t_ctx.hash_table_contexts.get_mut(&build_table_idx) {
@@ -992,7 +973,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
             }
             self.program.emit_insn(Insn::IfPos {
                 reg: grace_flag_reg,
-                target_pc: grace_hash_next_label,
+                target_pc: grace_hash_next_label.seam_to_label(),
                 decrement_by: 0,
             });
         }
@@ -1000,13 +981,11 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
         self.program.emit_insn(Insn::HashNext {
             hash_table_id: hash_table_reg,
             dest_reg: match_reg,
-            target_pc: hash_next_target,
+            target_pc: hash_next_target.seam_to_label(),
             payload_dest_reg,
             num_payload,
         });
-        self.program.emit_insn(Insn::Goto {
-            target_pc: match_found_label,
-        });
+        Scope::new(self.program).run(Jump(match_found_label));
 
         Ok(ProbeCloseState {
             label_next_probe_row,
@@ -1026,18 +1005,15 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
             let lj_meta = self.t_ctx.meta_left_joins[probe_table_idx]
                 .as_ref()
                 .expect("FULL OUTER probe table must have left join metadata");
-            let reg_match_flag = lj_meta.reg_match_flag;
+            let matched = lj_meta.matched;
 
             if let Some(check_outer_label) = self.hash_ctx.labels.check_outer {
-                self.program.preassign_label_to_next_insn(check_outer_label);
+                Scope::new(self.program).run(PlaceTarget(check_outer_label));
             }
-            self.program
-                .preassign_label_to_next_insn(lj_meta.label_match_flag_check_value);
 
-            self.program.emit_insn(Insn::IfPos {
-                reg: reg_match_flag,
-                target_pc: label_next_probe_row,
-                decrement_by: 0,
+            Scope::new(self.program).run(LeaveWhenSet {
+                flag: matched,
+                to: label_next_probe_row,
             });
 
             if let Some(cursor_id) = self.hash_ctx.build_table_cursor_id {
@@ -1063,9 +1039,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
                     self.table_index,
                     self.hash_join_op.join_type,
                     label_next_probe_row,
-                    self.hash_ctx
-                        .inner_loop_gosub_reg
-                        .zip(self.hash_ctx.labels.inner_loop_gosub),
+                    self.hash_ctx.inner_loops,
                     payload_regs(
                         self.hash_ctx.payload_start_reg,
                         self.hash_ctx.payload_columns.len(),
@@ -1087,8 +1061,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
             semi_anti_next_anchor,
         } = state;
 
-        self.program
-            .preassign_label_to_next_insn(label_next_probe_row);
+        Scope::new(self.program).run(PlaceTarget(label_next_probe_row));
 
         HashProbeCloseOutcome {
             semi_anti_next_anchor,
@@ -1125,7 +1098,7 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
     let num_payload = hash_ctx.payload_columns.len();
     let build_table_cursor_id = hash_ctx.build_table_cursor_id;
     // The code that tests the conditions of a row jumps to this label.
-    let label_next_unmatched = program.allocate_label();
+    let label_next_unmatched = Scope::new(program).run(NewTarget);
     let unmatched_rows = Scope::new(program).run(BeginUnmatchedBuildRows {
         build: BuildSide::seam_from_hash_ctx(
             hash_table_reg,
@@ -1145,15 +1118,13 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
         table_index,
         hash_join_op.join_type,
         label_next_unmatched,
-        hash_ctx
-            .inner_loop_gosub_reg
-            .zip(hash_ctx.labels.inner_loop_gosub),
+        hash_ctx.inner_loops,
         payload_regs(payload_dest_reg, num_payload),
     )?;
 
     Scope::new(program).run(EndUnmatchedBuildRows {
         rows: unmatched_rows,
-        next_row: Place::seam_from_label(label_next_unmatched),
+        next_row: label_next_unmatched,
     });
     Ok(())
 }
@@ -1199,16 +1170,16 @@ impl GraceHashLoop {
         let num_payload = hash_ctx.payload_columns.len();
         let is_full_outer = hash_join_op.join_type == HashJoinType::FullOuter;
 
-        let grace_done = program.allocate_label();
-        let grace_partition_top = program.allocate_label();
-        let grace_probe_top = program.allocate_label();
-        let grace_advance = program.allocate_label();
-        let grace_cleanup = program.allocate_label();
+        let grace_done = Scope::new(program).run(NewTarget);
+        let grace_partition_top = Scope::new(program).run(NewTarget);
+        let grace_probe_top = Scope::new(program).run(NewTarget);
+        let grace_advance = Scope::new(program).run(NewTarget);
+        let grace_cleanup = Scope::new(program).run(NewTarget);
 
         // HashGraceInit: finalize probe spill + grace_begin
         program.emit_insn(Insn::HashGraceInit {
             hash_table_id: to_u32(hash_table_reg),
-            target_pc: grace_done,
+            target_pc: grace_done.seam_to_label(),
         });
 
         // Set grace mode flag = 1
@@ -1218,22 +1189,22 @@ impl GraceHashLoop {
         });
 
         // grace_partition_top: load build partition + first probe chunk
-        program.preassign_label_to_next_insn(grace_partition_top);
+        Scope::new(program).run(PlaceTarget(grace_partition_top));
         program.emit_insn(Insn::HashGraceLoadPartition {
             hash_table_id: to_u32(hash_table_reg),
-            target_pc: grace_cleanup,
+            target_pc: grace_cleanup.seam_to_label(),
         });
 
         // grace_probe_top: get next probe entry (writes keys + rowid to registers)
-        program.preassign_label_to_next_insn(grace_probe_top);
+        Scope::new(program).run(PlaceTarget(grace_probe_top));
 
         // FULL OUTER: reset match flag before each probe entry so we can detect misses
         if is_full_outer {
             let probe_table_idx = hash_join_op.probe_table_idx;
             if let Some(lj_meta) = t_ctx.meta_left_joins[probe_table_idx].as_ref() {
-                program.emit_insn(Insn::Integer {
-                    value: 0,
-                    dest: lj_meta.reg_match_flag,
+                Scope::new(program).run(SetFlag {
+                    flag: lj_meta.matched,
+                    to: false,
                 });
             }
         }
@@ -1243,21 +1214,21 @@ impl GraceHashLoop {
             key_start_reg: to_u32(hash_ctx.key_start_reg),
             num_keys: to_u32(hash_ctx.num_keys),
             probe_rowid_dest: to_u32(probe_rowid_reg),
-            target_pc: grace_advance,
+            target_pc: grace_advance.seam_to_label(),
         });
 
         // Re-position probe cursor via SeekRowid
         program.emit_insn(Insn::SeekRowid {
             cursor_id: probe_cursor_id,
             src_reg: probe_rowid_reg,
-            target_pc: grace_probe_top,
+            target_pc: grace_probe_top.seam_to_label(),
         });
 
         // For FULL OUTER, HashProbe miss needs to go to the outer-check path
         // (emit unmatched probe row with NULL build columns).
         // For INNER/LEFT OUTER, miss just advances to next probe entry.
         let grace_outer_check = if is_full_outer {
-            program.allocate_label()
+            Scope::new(program).run(NewTarget)
         } else {
             grace_probe_top
         };
@@ -1268,8 +1239,8 @@ impl GraceHashLoop {
             key_start_reg: to_u32(hash_ctx.key_start_reg),
             num_keys: to_u32(hash_ctx.num_keys),
             dest_reg: to_u32(match_reg),
-            target_pc: grace_outer_check,
-            deferred_target_pc: grace_probe_top,
+            target_pc: grace_outer_check.seam_to_label(),
+            deferred_target_pc: grace_probe_top.seam_to_label(),
             payload_dest_reg: payload_dest_reg.map(to_u32),
             num_payload: to_u32(num_payload),
             probe_rowid_reg: None, // grace-only: HashGraceLoadPartition already loaded this partition
@@ -1277,14 +1248,12 @@ impl GraceHashLoop {
 
         // Jump INTO the shared inner body (conditions, result columns, aggregation).
         // The IfPos dispatch before the main loop's HashNext will route back here.
-        program.emit_insn(Insn::Goto {
-            target_pc: match_found_label,
-        });
+        Scope::new(program).run(Jump(match_found_label));
 
         // grace_hash_next: the grace loop's own HashNext, reached via IfPos dispatch
         // from the shared body.
         if let Some(grace_hash_next_label) = hash_ctx.labels.grace_hash_next {
-            program.preassign_label_to_next_insn(grace_hash_next_label);
+            Scope::new(program).run(PlaceTarget(grace_hash_next_label));
         }
 
         // For FULL OUTER, HashNext miss goes to outer check (unmatched probe row).
@@ -1292,27 +1261,24 @@ impl GraceHashLoop {
         program.emit_insn(Insn::HashNext {
             hash_table_id: hash_table_reg,
             dest_reg: match_reg,
-            target_pc: grace_outer_check,
+            target_pc: grace_outer_check.seam_to_label(),
             payload_dest_reg,
             num_payload,
         });
         // Another match found, loop back to shared body
-        program.emit_insn(Insn::Goto {
-            target_pc: match_found_label,
-        });
+        Scope::new(program).run(Jump(match_found_label));
 
         // FULL OUTER: unmatched probe row path.
         // If match_flag is still 0, emit the probe row with NULL build columns.
         if is_full_outer {
-            program.preassign_label_to_next_insn(grace_outer_check);
+            Scope::new(program).run(PlaceTarget(grace_outer_check));
 
             let probe_table_idx = hash_join_op.probe_table_idx;
             if let Some(lj_meta) = t_ctx.meta_left_joins[probe_table_idx].as_ref() {
                 // If match_flag > 0, a match was found, skip to next probe entry
-                program.emit_insn(Insn::IfPos {
-                    reg: lj_meta.reg_match_flag,
-                    target_pc: grace_probe_top,
-                    decrement_by: 0,
+                Scope::new(program).run(LeaveWhenSet {
+                    flag: lj_meta.matched,
+                    to: grace_probe_top,
                 });
             }
 
@@ -1341,28 +1307,24 @@ impl GraceHashLoop {
                     table_index,
                     hash_join_op.join_type,
                     grace_probe_top,
-                    hash_ctx
-                        .inner_loop_gosub_reg
-                        .zip(hash_ctx.labels.inner_loop_gosub),
+                    hash_ctx.inner_loops,
                     payload_regs(payload_dest_reg, num_payload),
                 )?;
             }
 
             // Advance to next probe entry
-            program.emit_insn(Insn::Goto {
-                target_pc: grace_probe_top,
-            });
+            Scope::new(program).run(Jump(grace_probe_top));
         }
 
         // grace_advance: probe entries exhausted for this partition.
-        program.preassign_label_to_next_insn(grace_advance);
+        Scope::new(program).run(PlaceTarget(grace_advance));
 
         // Scan unmatched build rows before eviction removes their match bits.
         if hash_join_op.join_type.keeps_unmatched_build_rows() {
             if let Some(plan) = select_plan {
                 // The code that tests the conditions of a row jumps to
                 // this label.
-                let grace_next_unmatched = program.allocate_label();
+                let grace_next_unmatched = Scope::new(program).run(NewTarget);
                 let unmatched_rows = Scope::new(program).run(BeginUnmatchedBuildRows {
                     build: BuildSide::seam_from_hash_ctx(
                         hash_table_reg,
@@ -1382,15 +1344,13 @@ impl GraceHashLoop {
                     table_index,
                     hash_join_op.join_type,
                     grace_next_unmatched,
-                    hash_ctx
-                        .inner_loop_gosub_reg
-                        .zip(hash_ctx.labels.inner_loop_gosub),
+                    hash_ctx.inner_loops,
                     payload_regs(payload_dest_reg, num_payload),
                 )?;
 
                 Scope::new(program).run(EndUnmatchedBuildRows {
                     rows: unmatched_rows,
-                    next_row: Place::seam_from_label(grace_next_unmatched),
+                    next_row: grace_next_unmatched,
                 });
             }
         }
@@ -1398,21 +1358,19 @@ impl GraceHashLoop {
         // Evict current partition, advance to next
         program.emit_insn(Insn::HashGraceAdvancePartition {
             hash_table_id: to_u32(hash_table_reg),
-            target_pc: grace_cleanup,
+            target_pc: grace_cleanup.seam_to_label(),
         });
-        program.emit_insn(Insn::Goto {
-            target_pc: grace_partition_top,
-        });
+        Scope::new(program).run(Jump(grace_partition_top));
 
         // grace_cleanup: clear grace mode flag
-        program.preassign_label_to_next_insn(grace_cleanup);
+        Scope::new(program).run(PlaceTarget(grace_cleanup));
         program.emit_insn(Insn::Integer {
             value: 0,
             dest: grace_flag_reg,
         });
 
         // grace_done
-        program.preassign_label_to_next_insn(grace_done);
+        Scope::new(program).run(PlaceTarget(grace_done));
         Ok(())
     }
 }

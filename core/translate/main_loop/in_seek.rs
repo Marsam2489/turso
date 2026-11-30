@@ -5,6 +5,9 @@ use super::*;
 /// The outer loop reads one value from the `IN` list. The inner loop reads all
 /// table or index rows that match that value.
 /// The main loop and the unmatched-right read use this bytecode shape.
+///
+/// `row_loop` is the inner loop. The result is the started inner loop, and
+/// the outer loop for [emit_in_seek_end].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_start(
     program: &mut ProgramBuilder,
@@ -14,66 +17,59 @@ pub(super) fn emit_in_seek_start(
     source: &InSeekSource,
     table_cursor_id: Option<CursorID>,
     index_cursor_id: Option<CursorID>,
-    loop_start: BranchOffset,
-    loop_end: BranchOffset,
-) -> Result<InSeekMetadata> {
+    row_loop: RowLoop,
+) -> Result<(RowLoop, InSeekMetadata)> {
     let source_cursor_id =
         open_in_seek_source_cursor(program, table_references, resolver, index, source)?;
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
+    let values = Scope::new(program).run(DeclareLoop);
+    let values = Scope::new(program).run(BeginLoop {
+        of: values,
+        rows: Rows::Scan {
+            cursor: OpenCursor::seam_from_cursor_id(source_cursor_id),
+            direction: IterationDirection::Forwards,
+            counted_as: Steps::Search,
+        },
+    })?;
 
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    let next_value = program.allocate_label();
-    let seek_reg = emit_in_seek_key(
+    let key = emit_in_seek_key(
         program,
         table_references,
         resolver,
         index,
         source,
         source_cursor_id,
-        next_value,
+        values.next(),
     )?;
-    if index.is_none() {
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
-            src_reg: seek_reg,
-            target_pc: next_value,
-        });
+    let row_loop = if index.is_none() {
+        Scope::new(program).run(BeginLoop {
+            of: row_loop,
+            rows: Rows::RowWithRowid {
+                cursor: OpenCursor::seam_from_cursor_id(
+                    table_cursor_id.expect("a rowid IN search must have a table cursor"),
+                ),
+                rowid: key,
+            },
+        })?
     } else {
         let index_cursor_id =
             index_cursor_id.expect("an indexed IN search must have an index cursor");
-        program.emit_insn(Insn::SeekGE {
-            cursor_id: index_cursor_id,
-            start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value,
-            is_index: true,
-            eq_only: false,
-            null_matching_mask: Default::default(),
-        });
-        program.preassign_label_to_next_insn(loop_start);
-        program.emit_insn(Insn::IdxGT {
-            cursor_id: index_cursor_id,
-            start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value,
-        });
+        let row_loop = Scope::new(program).run(BeginLoop {
+            of: row_loop,
+            rows: Rows::IndexKey {
+                cursor: OpenCursor::seam_from_cursor_id(index_cursor_id),
+                key,
+            },
+        })?;
         if let Some(table_cursor_id) = table_cursor_id {
             program.emit_deferred_seek(index_cursor_id, table_cursor_id);
         }
-    }
+        row_loop
+    };
 
-    Ok(InSeekMetadata {
-        ephemeral_cursor_id: source_cursor_id,
-        outer_loop_start,
-        next_val_label: next_value,
-    })
+    Ok((row_loop, InSeekMetadata { values }))
 }
 
 /// Read the current `IN` value into a new register and return it as a seek
@@ -88,8 +84,8 @@ pub(super) fn emit_in_seek_key(
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
     source_cursor_id: CursorID,
-    next_value: BranchOffset,
-) -> Result<usize> {
+    next_value: Target,
+) -> Result<Val> {
     let seek_reg = program.alloc_register();
     program.emit_insn(Insn::Column {
         cursor_id: source_cursor_id,
@@ -99,7 +95,7 @@ pub(super) fn emit_in_seek_key(
     });
     program.emit_insn(Insn::IsNull {
         reg: seek_reg,
-        target_pc: next_value,
+        target_pc: next_value.seam_to_label(),
     });
     if let (Some(index), InSeekSource::Subquery { .. }) = (index, source) {
         encode_seek_keys_for_custom_types(
@@ -113,7 +109,7 @@ pub(super) fn emit_in_seek_key(
             resolver,
         )?;
     }
-    Ok(seek_reg)
+    Ok(Val::seam_from_register(seek_reg))
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
@@ -135,12 +131,8 @@ pub(super) fn open_in_seek_source_cursor(
 ) -> Result<CursorID> {
     match source {
         InSeekSource::LiteralList { values, affinity } => {
-            let label_once_end = if values.iter().all(|value| value.is_constant(resolver)) {
-                let label_once_end = program.allocate_label();
-                program.emit_insn(Insn::Once {
-                    target_pc_when_reentered: label_once_end,
-                });
-                Some(label_once_end)
+            let filled_once = if values.iter().all(|value| value.is_constant(resolver)) {
+                Some(Scope::new(program).run(SkipAfterFirstRun))
             } else {
                 None
             };
@@ -217,8 +209,8 @@ pub(super) fn open_in_seek_source_cursor(
                     flags: IdxInsertFlags::new().no_op_duplicate(),
                 });
             }
-            if let Some(label_once_end) = label_once_end {
-                program.preassign_label_to_next_insn(label_once_end);
+            if let Some(filled_once) = filled_once {
+                Scope::new(program).run(EndSkip(filled_once));
             }
             Ok(eph_cursor)
         }
@@ -227,27 +219,14 @@ pub(super) fn open_in_seek_source_cursor(
 }
 
 /// Emit the end of the two-level loop for an `IN` search.
+///
+/// An index key can identify more than one row. The inner loop reads all
+/// matching rows before the outer loop advances to the next `IN` value.
 pub(super) fn emit_in_seek_end(
     program: &mut ProgramBuilder,
-    index_cursor_id: Option<CursorID>,
-    loop_start: BranchOffset,
+    row_loop: RowLoop,
     meta: &InSeekMetadata,
 ) {
-    if let Some(index_cursor_id) = index_cursor_id {
-        // An index key can identify more than one row. The inner loop reads all
-        // matching rows before the outer loop advances to the next `IN` value.
-        program.emit_insn(Insn::Next {
-            cursor_id: index_cursor_id,
-            pc_if_next: loop_start,
-            fullscan: false,
-            is_index: false,
-        });
-    }
-    program.preassign_label_to_next_insn(meta.next_val_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: meta.ephemeral_cursor_id,
-        pc_if_next: meta.outer_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
+    Scope::new(program).run(EndLoop(row_loop));
+    Scope::new(program).run(EndLoop(meta.values));
 }

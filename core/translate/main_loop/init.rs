@@ -141,9 +141,8 @@ impl InitLoop {
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() {
                     let lj_metadata = LeftJoinMetadata {
-                        reg_match_flag: program.alloc_register(),
-                        label_match_flag_set_true: program.allocate_label(),
-                        label_match_flag_check_value: program.allocate_label(),
+                        matched: Scope::new(program).run(DeclareFlag),
+                        row_matched: Scope::new(program).run(NewTarget),
                     };
                     t_ctx.meta_left_joins[table_index] = Some(lj_metadata);
                 }
@@ -160,14 +159,14 @@ impl InitLoop {
                         .expect("table must be in join_order");
                     let outer_table_idx =
                         find_non_semi_anti_ancestor(join_order, tables.joined_tables(), join_idx);
-                    // For hash join probe tables, loop_labels.next points to the probe
+                    // For hash join probe tables, the `next` of the loop points to the probe
                     // cursor's Next (which advances to the next outer row), but we need
                     // to jump to the HashNext (which advances to the next hash match
                     // for the current outer row). We allocate a fresh label here and
                     // resolve it in close_loop at the right point.
                     let sa_metadata = SemiAntiJoinMetadata {
-                        label_body: program.allocate_label(),
-                        label_next_outer: program.allocate_label(),
+                        label_body: Scope::new(program).run(NewTarget),
+                        label_next_outer: Scope::new(program).run(NewTarget),
                         outer_table_idx,
                     };
                     t_ctx.meta_semi_anti_joins[table_index] = Some(sa_metadata);
@@ -189,10 +188,7 @@ impl InitLoop {
         for right_join in t_ctx.meta_right_joins.iter().flatten() {
             // A correlated subquery can run this loop more than once. Clear the
             // old return address before the first path reaches Return.
-            program.emit_insn(Insn::Null {
-                dest: right_join.return_reg,
-                dest_end: None,
-            });
+            Scope::new(program).run(ForgetCaller(right_join.body));
             program.emit_insn(Insn::OpenEphemeral {
                 cursor_id: right_join.matched_rows_cursor_id,
                 is_table: false,
@@ -202,19 +198,14 @@ impl InitLoop {
         for cond in where_clause.iter().filter(|c| {
             c.should_eval_before_loop(join_order, subqueries, Some(tables), &t_ctx.resolver)
         }) {
-            let jump_target = program.allocate_label();
-            let meta = ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: jump_target,
-                jump_target_when_false: t_ctx.label_main_loop_end.expect(
+            Scope::new(program).run(JumpUnless {
+                condition: &cond.expr,
+                tables,
+                resolver: &t_ctx.resolver,
+                to: Target::seam_from_label(t_ctx.label_main_loop_end.expect(
                     "main_loop_end label should be set before emitting condition expressions",
-                ),
-                jump_target_when_null: t_ctx.label_main_loop_end.expect(
-                    "main_loop_end label should be set before emitting condition expressions",
-                ),
-            };
-            translate_condition_expr(program, tables, &cond.expr, meta, &t_ctx.resolver)?;
-            program.preassign_label_to_next_insn(jump_target);
+                )),
+            })?;
         }
 
         Ok(())
@@ -277,9 +268,8 @@ fn right_join_metadata(
         matched_rows_cursor_id: program.alloc_cursor_id(CursorType::BTreeIndex(matched_rows_index)),
         key_start_reg: program.alloc_registers(key_len),
         primary_key_columns,
-        return_reg: program.alloc_register(),
-        body_label: program.allocate_label(),
-        return_label: program.allocate_label(),
+        body: Scope::new(program).run(DeclareSub),
+        row_done: Scope::new(program).run(NewTarget),
     })
 }
 
@@ -324,12 +314,12 @@ fn emit_percentile_fraction_check(
     // NULL skips the range check and propagates to a NULL result in finalize.
     // Use one scratch register for both bounds: success falls through to `done`
     // via `Le` on the upper bound; failure on either bound jumps to `bad: Halt`.
-    let done = program.allocate_label();
-    let bad = program.allocate_label();
+    let done = Scope::new(program).run(NewTarget);
+    let bad = Scope::new(program).run(NewTarget);
     let bound_reg = program.alloc_register();
     program.emit_insn(Insn::IsNull {
         reg: fraction_reg,
-        target_pc: done,
+        target_pc: done.seam_to_label(),
     });
     program.emit_insn(Insn::Real {
         value: 0.0,
@@ -338,7 +328,7 @@ fn emit_percentile_fraction_check(
     program.emit_insn(Insn::Lt {
         lhs: fraction_reg,
         rhs: bound_reg,
-        target_pc: bad,
+        target_pc: bad.seam_to_label(),
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
     });
@@ -349,11 +339,11 @@ fn emit_percentile_fraction_check(
     program.emit_insn(Insn::Le {
         lhs: fraction_reg,
         rhs: bound_reg,
-        target_pc: done,
+        target_pc: done.seam_to_label(),
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
     });
-    program.preassign_label_to_next_insn(bad);
+    Scope::new(program).run(PlaceTarget(bad));
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
@@ -361,7 +351,7 @@ fn emit_percentile_fraction_check(
         on_error: None,
         description_reg: None,
     });
-    program.preassign_label_to_next_insn(done);
+    Scope::new(program).run(PlaceTarget(done));
     agg.fraction_reg = Some(fraction_reg);
     Ok(())
 }

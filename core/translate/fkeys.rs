@@ -4,9 +4,9 @@ use super::{translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::namespace::NamespaceRef;
 use crate::ops::row_write::{
     ChildrenWithKey, FkStep, ForeignKeyReport, IndexLookupForm, NullKey, ParentLookup, SameRow,
-    SameRowCollation, SeekForm, SeekRow, SkipChild, Target, Via,
+    SameRowCollation, SeekForm, SeekRow, SkipChild, Via,
 };
-use crate::ops::{OpenCursor, Scope, Val, Vals};
+use crate::ops::{OpenCursor, Scope, Target, Val, Vals};
 use crate::translate::emitter::{
     delete::emit_fk_child_decrement_for_key, emit_columns_and_dependencies,
 };

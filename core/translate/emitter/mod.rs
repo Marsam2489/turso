@@ -14,7 +14,7 @@ use super::{
         walk_expr, BindingBehavior, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
-    main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
+    main_loop::{LeftJoinMetadata, RightJoinMetadata, SemiAntiJoinMetadata},
     order_by::SortMetadata,
     plan::{
         BitSet, HashJoinType, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
@@ -29,9 +29,10 @@ use crate::ast::{self, Expr, RefAct, ResolveType, SubqueryType, TableInternalId,
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::{
-    row_write::Target,
+    row_loop::{DeclareLoop, RowLoop},
     slot::{Counter, Counts, JumpIfZero, SetCounter, SetLimitPlusOffset},
-    Scope,
+    subroutine::Sub,
+    Scope, Target,
 };
 use crate::schema::{
     BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
@@ -1052,30 +1053,27 @@ impl LimitCtx {
 pub(crate) struct HashLabels {
     /// Label for hash join match processing (points to just after HashProbe instruction)
     /// Used by HashNext to jump back to process additional matches without re-probing
-    pub match_found: BranchOffset,
+    pub match_found: Target,
     /// Label for advancing to the next hash match (points to HashNext instruction).
     /// When conditions fail within a hash join, they should jump here to try the next
     /// hash match, rather than jumping to the outer loop's next label.
-    pub next: BranchOffset,
+    pub next: Target,
     /// Jump target for unmatched probe rows (outer joins only).
-    pub check_outer: Option<BranchOffset>,
-    /// Entry label for the inner-loop subroutine.
-    pub inner_loop_gosub: Option<BranchOffset>,
+    pub check_outer: Option<Target>,
     /// Return label for the inner-loop subroutine.
-    pub inner_loop_return: Option<BranchOffset>,
+    pub inner_loop_return: Option<Target>,
     /// Label that skips past the subroutine body (resolved after Return).
-    pub inner_loop_skip: Option<BranchOffset>,
+    pub inner_loop_skip: Option<Target>,
     /// Label for the grace loop's own HashNext (resolved during grace loop emission).
-    pub grace_hash_next: Option<BranchOffset>,
+    pub grace_hash_next: Option<Target>,
 }
 
 impl HashLabels {
-    pub fn new(match_found: BranchOffset, next: BranchOffset) -> Self {
+    pub fn new(match_found: Target, next: Target) -> Self {
         Self {
             match_found,
             next,
             check_outer: None,
-            inner_loop_gosub: None,
             inner_loop_return: None,
             inner_loop_skip: None,
             grace_hash_next: None,
@@ -1098,9 +1096,9 @@ pub struct HashCtx {
     pub payload_columns: Vec<MaterializedColumnRef>,
     pub build_table_cursor_id: Option<CursorID>,
     pub join_type: HashJoinType,
-    /// Gosub register for the inner-loop subroutine wrapping subsequent tables.
+    /// The inner-loop subroutine wrapping subsequent tables.
     /// Outer hash joins wrap inner loops so unmatched-row paths can re-enter via Gosub.
-    pub inner_loop_gosub_reg: Option<usize>,
+    pub inner_loops: Option<Sub>,
     /// Probe-side rowid register for grace hash join (from RowId before HashProbe).
     pub probe_rowid_reg: Option<usize>,
     /// Starting register for probe key values.
@@ -1116,8 +1114,10 @@ pub struct HashCtx {
 /// It is used for maintaining state and control flow during the bytecode
 /// generation process.
 pub struct TranslateCtx<'a> {
-    // A typical query plan is a nested loop. Each loop has its own LoopLabels (see the definition of LoopLabels for more details)
-    pub labels_main_loop: Vec<LoopLabels>,
+    /// A typical query plan is a nested loop. This is the loop of each table
+    /// of the FROM clause. The code that starts a loop puts the started loop
+    /// here, for the code that ends it.
+    pub main_loops: Vec<RowLoop>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub label_main_loop_end: Option<BranchOffset>,
@@ -1189,9 +1189,8 @@ pub struct TranslateCtx<'a> {
 /// Metadata for the two-level loop emitted by `Search::InSeek`.
 #[derive(Debug)]
 pub struct InSeekMetadata {
-    pub ephemeral_cursor_id: CursorID,
-    pub outer_loop_start: BranchOffset,
-    pub next_val_label: BranchOffset,
+    /// The outer loop, over the values of the `IN` list.
+    pub values: RowLoop,
 }
 
 impl<'a> TranslateCtx<'a> {
@@ -1202,7 +1201,9 @@ impl<'a> TranslateCtx<'a> {
         unsafe_testing: bool,
     ) -> Self {
         TranslateCtx {
-            labels_main_loop: (0..table_count).map(|_| LoopLabels::new(program)).collect(),
+            main_loops: (0..table_count)
+                .map(|_| Scope::new(program).run(DeclareLoop))
+                .collect(),
             label_main_loop_end: None,
             reg_agg_start: None,
             reg_nonagg_emit_once_flag: None,

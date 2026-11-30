@@ -8,13 +8,12 @@ use crate::ops::row_write::{
     Affinities, BeforeWrite, CdcAfterImage, CdcChange, CdcRow, ChildrenWithKey, ConstraintHalt,
     ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EndConflict, EndGuard, EntryRowid,
     Failed, FireActions, FireTriggers, FkStep, ForeignKeyReport, ForeignKeysOnDelete, FoundRowid,
-    InIndex, IndexKey, IndexLookupForm, IndexRecord, InsertIndexEntry, Jump, Key, KeyOf,
-    NotNullReport, NullKey, OldRow, OnError, OnIgnore, ParentLookup, PrepareActions, ProbeRowid,
-    ProbeUniqueIndex, RecordPlace, RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport,
-    SameRow, SameRowCollation, SeekForm, SeekRow, SkipChild, SkipUnlessMember, Target, Via,
-    WriteRow,
+    InIndex, IndexKey, IndexLookupForm, IndexRecord, InsertIndexEntry, Key, KeyOf, NotNullReport,
+    NullKey, OldRow, OnError, OnIgnore, ParentLookup, PrepareActions, ProbeRowid, ProbeUniqueIndex,
+    RecordPlace, RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow,
+    SameRowCollation, SeekForm, SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
 };
-use crate::ops::{OpenCursor, Scope, Store, Val, Vals, Value};
+use crate::ops::{Jump, OpenCursor, Scope, Store, Target, Val, Vals, Value};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;

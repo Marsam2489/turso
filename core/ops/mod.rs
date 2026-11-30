@@ -18,10 +18,12 @@ pub mod index_build;
 pub mod plain_rows;
 pub mod query_source;
 mod row;
+pub mod row_loop;
 pub mod row_write;
 pub mod rowid_watermark;
 pub mod schema_change;
 pub mod schema_memory;
+pub mod seek;
 pub mod sequence_rows;
 pub mod sink;
 pub mod slot;
@@ -31,11 +33,13 @@ pub mod statement;
 pub mod subroutine;
 pub mod table_rows;
 pub mod table_storage;
+pub mod target;
 pub mod temp_store;
 mod val;
 pub mod validate;
 
 pub use row::{EmitRow, RowBuffer, Value};
+pub use target::{Jump, NewTarget, PlaceTarget, PlaceWith, Target};
 pub use val::DeclareVal;
 pub use val::{NewConstant, NewVal, OpenCursor, Store, Val, Vals};
 
