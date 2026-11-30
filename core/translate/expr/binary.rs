@@ -524,6 +524,10 @@ pub(super) fn emit_binary_insn(
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
 ) -> Result<()> {
+    // The caller chose the registers of the operands and of the result.
+    let lhs_value = Val::seam_from_register(lhs);
+    let rhs_value = Val::seam_from_register(rhs);
+    let into = Val::seam_from_register(target_register);
     let metadata = ExprContext::new(referenced_tables, resolver);
     let mut affinity = Affinity::Blob;
     if op.is_comparison() {
@@ -535,22 +539,22 @@ pub(super) fn emit_binary_insn(
         Scope::new(program).run(TruthOf {
             test: Test::Holds(Comparison {
                 relation,
-                lhs: Val::seam_from_register(lhs),
-                rhs: Val::seam_from_register(rhs),
+                lhs: lhs_value,
+                rhs: rhs_value,
                 affinity,
                 collation: collation()?,
                 nulls,
             }),
-            into: Val::seam_from_register(target_register),
+            into,
         });
         return Ok(());
     }
     if let Some(operator) = TwoValueOperator::of(op) {
         Scope::new(program).run(ApplyOperator {
             operator,
-            lhs: Val::seam_from_register(lhs),
-            rhs: Val::seam_from_register(rhs),
-            into: Val::seam_from_register(target_register),
+            lhs: lhs_value,
+            rhs: rhs_value,
+            into,
         });
         return Ok(());
     }
@@ -563,7 +567,7 @@ pub(super) fn emit_binary_insn(
                 ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
                 _ => unreachable!(),
             };
-            emit_binary_function(program, Func::Json(json_func), lhs, rhs, target_register)
+            emit_binary_function(program, Func::Json(json_func), lhs_value, rhs_value, into)
         }
         ast::Operator::Concat => {
             if is_array(lhs_expr, referenced_tables, resolver)
@@ -584,7 +588,7 @@ pub(super) fn emit_binary_insn(
         }
         ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
             let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            emit_binary_function(program, func, lhs, rhs, target_register);
+            emit_binary_function(program, func, lhs_value, rhs_value, into);
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
     }
@@ -605,6 +609,10 @@ pub(super) fn emit_binary_condition_insn(
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
+    // The caller chose the registers of the operands and of the result.
+    let lhs_value = Val::seam_from_register(lhs);
+    let rhs_value = Val::seam_from_register(rhs);
+    let into = Val::seam_from_register(target_register);
     let metadata = ExprContext::new(referenced_tables, resolver);
     let mut affinity = Affinity::Blob;
     if op.is_comparison() {
@@ -674,8 +682,8 @@ pub(super) fn emit_binary_condition_insn(
         Scope::new(program).run(JumpWhen {
             comparison: Comparison {
                 relation,
-                lhs: Val::seam_from_register(lhs),
-                rhs: Val::seam_from_register(rhs),
+                lhs: lhs_value,
+                rhs: rhs_value,
                 affinity,
                 collation: collation()?,
                 nulls,
@@ -688,9 +696,9 @@ pub(super) fn emit_binary_condition_insn(
     if let Some(operator) = TwoValueOperator::of(&op_to_use) {
         Scope::new(program).run(ApplyOperator {
             operator,
-            lhs: Val::seam_from_register(lhs),
-            rhs: Val::seam_from_register(rhs),
-            into: Val::seam_from_register(target_register),
+            lhs: lhs_value,
+            rhs: rhs_value,
+            into,
         });
         eval_result(program, target_register);
         return Ok(());
@@ -704,7 +712,7 @@ pub(super) fn emit_binary_condition_insn(
                 ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
                 _ => unreachable!(),
             };
-            emit_binary_function(program, Func::Json(json_func), lhs, rhs, target_register);
+            emit_binary_function(program, Func::Json(json_func), lhs_value, rhs_value, into);
             eval_result(program, target_register);
         }
         ast::Operator::Concat => {
@@ -727,7 +735,7 @@ pub(super) fn emit_binary_condition_insn(
         }
         ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
             let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            emit_binary_function(program, func, lhs, rhs, target_register);
+            emit_binary_function(program, func, lhs_value, rhs_value, into);
             eval_result(program, target_register);
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
@@ -780,16 +788,10 @@ fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: 
 
 /// Calls `func` on the two operands of a binary operator. The operands are in
 /// registers that [resolve_expr()] chose.
-fn emit_binary_function(
-    program: &mut ProgramBuilder,
-    func: Func,
-    lhs: usize,
-    rhs: usize,
-    target_register: usize,
-) {
+fn emit_binary_function(program: &mut ProgramBuilder, func: Func, lhs: Val, rhs: Val, into: Val) {
     Scope::new(program).run(CallFunctionOnValues::new(
         func,
-        Computed::TwoValues(Val::seam_from_register(lhs), Val::seam_from_register(rhs)),
-        Val::seam_from_register(target_register),
+        Computed::TwoValues(lhs, rhs),
+        into,
     ));
 }
