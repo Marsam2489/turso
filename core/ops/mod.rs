@@ -12,6 +12,7 @@
 
 pub mod aggregate;
 pub mod coroutine;
+pub mod cursor_move;
 pub mod eval;
 pub mod function_call;
 pub mod hash_join;
@@ -39,10 +40,11 @@ pub mod target;
 pub mod temp_store;
 mod val;
 pub mod validate;
+pub mod window_frame;
 
 pub use row::{EmitRow, RowBuffer, Value};
 pub use target::{Jump, NewTarget, PlaceTarget, PlaceWith, Target};
-pub use val::DeclareVal;
+pub use val::{CopyVal, DeclareVal, DeclareVals};
 pub use val::{NewConstant, NewVal, OpenCursor, Store, Val, Vals};
 
 use crate::vdbe::builder::ProgramBuilder;

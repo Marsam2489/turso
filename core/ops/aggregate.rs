@@ -11,27 +11,34 @@
 //!   the rows from which the loop reads the columns that are outside the
 //!   aggregate functions.
 //!
+//! A window keeps one accumulator for each of its functions, and its rows
+//! enter and leave the frame. Its operations are [`ClearAccumulators`],
+//! [`LoadArguments`], [`SkipUnlessFilter`], [`WindowFunctionStep`],
+//! [`AccumulatorInverse`], [`AccumulatorValue`] and
+//! [`TakeAccumulatorResult`].
+//!
 //! The paths in the comments are relative to `core/translate/`.
 
 use super::{
-    state::Flag,
-    val::{Val, Vals},
+    state::{Flag, Skip},
+    val::{OpenCursor, Val, Vals},
     Operation,
 };
 use crate::{
     ast,
-    function::{AccumulatorFunc, AggFunc},
+    function::{AccumulatorFunc, AggFunc, WindowFunc},
     sync::Arc,
     translate::{
         aggregation::open_aggregate_sorter,
         collate::CollationSeq,
         emitter::Resolver,
-        expr::{resolve_expr, translate_expr},
+        expr::{resolve_expr, translate_expr, walk_expr, WalkControl},
         expr_context::ExprContext,
         group_by::group_by_create_pseudo_table,
         order_by::sorter_insert,
         plan::{Aggregate, Distinctness, TableReferences},
     },
+    turso_assert_eq,
     vdbe::{
         builder::ProgramBuilder,
         insn::{AggStepData, Insn},
@@ -648,6 +655,249 @@ impl Operation for AggregateFinal<'_, '_, '_> {
             func: AccumulatorFunc::Agg(aggregate.func.clone()),
         });
         Ok(())
+    }
+}
+
+/// Sets each accumulator of `0` to NULL: no row was added yet.
+///
+/// Sites: the accumulators of the functions of a window, at the first row
+/// of a partition and before each scan of the frame of an EXCLUDE clause
+/// (`window.rs`).
+pub struct ClearAccumulators(pub Vals);
+
+impl Operation for ClearAccumulators {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Null {
+            dest: self.0.start,
+            dest_end: Some(self.0.start + self.0.count - 1),
+        });
+    }
+}
+
+/// Reads the arguments `args` of a window function from rows of the buffer
+/// of the window, into new registers that follow each other. Gives `None`
+/// for a function with no argument.
+///
+/// Argument `i` is read from the row that `cursors[i]` is on. Most
+/// arguments are one column of the buffer. An argument that is an
+/// expression reads each column that it names and is computed here, so that
+/// a JSON subtype is made after the row left the buffer.
+///
+/// The lowering says to the resolver where each argument is, and turns the
+/// cache of the resolver on. The site puts the cache back to the state of
+/// before when the step of the function is done.
+pub struct LoadArguments<'a, 'r, 's> {
+    pub args: &'a [ast::Expr],
+    pub cursors: Vec<OpenCursor>,
+    pub tables: &'a TableReferences,
+    pub resolver: &'r mut Resolver<'s>,
+}
+
+impl Operation for LoadArguments<'_, '_, '_> {
+    type Output = Result<Option<Vals>>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<Option<Vals>> {
+        let Self {
+            args,
+            cursors,
+            tables,
+            resolver,
+        } = self;
+        if args.is_empty() {
+            return Ok(None);
+        }
+        turso_assert_eq!(args.len(), cursors.len(), "one cursor for each argument");
+        let start = program.alloc_registers(args.len());
+        for (i, (arg, cursor)) in args.iter().zip(cursors).enumerate() {
+            let dest = start + i;
+            if let ast::Expr::Column { column, .. } = arg {
+                program.emit_insn(Insn::Column {
+                    cursor_id: cursor.cursor,
+                    column: *column,
+                    dest,
+                    default: None,
+                });
+            } else {
+                walk_expr(arg, &mut |node| {
+                    if let ast::Expr::Column { column, .. } = node {
+                        let value_reg = program.alloc_register();
+                        program.emit_insn(Insn::Column {
+                            cursor_id: cursor.cursor,
+                            column: *column,
+                            dest: value_reg,
+                            default: None,
+                        });
+                        resolver.cache_expr_reg(
+                            std::borrow::Cow::Owned(node.clone()),
+                            value_reg,
+                            false,
+                        );
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                    Ok(WalkControl::Continue)
+                })?;
+                resolver.expr_to_reg_cache_enabled = true;
+                translate_expr(program, Some(tables), arg, dest, resolver)?;
+            }
+            resolver.cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest, false);
+        }
+        Ok(Some(Vals {
+            start,
+            count: args.len(),
+        }))
+    }
+}
+
+/// Jumps over the part that follows unless the FILTER condition of a
+/// window function is true for the row that `cursor` is on. A condition
+/// that is NULL is not true.
+///
+/// The condition is one column of the buffer of the window, or an
+/// expression. This is not the FILTER guard of [`AggregateRowStep`], which
+/// reads the row of the query. Sites: the step and the inverse step of a
+/// window function (`window.rs`).
+pub struct SkipUnlessFilter<'a, 'r, 's> {
+    pub cursor: OpenCursor,
+    pub filter: &'a ast::Expr,
+    pub tables: &'a TableReferences,
+    pub resolver: &'r Resolver<'s>,
+}
+
+impl Operation for SkipUnlessFilter<'_, '_, '_> {
+    type Output = Result<Skip>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<Skip> {
+        let end = program.allocate_label();
+        let filter_reg = program.alloc_register();
+        if let ast::Expr::Column { column, .. } = self.filter {
+            program.emit_insn(Insn::Column {
+                cursor_id: self.cursor.cursor,
+                column: *column,
+                dest: filter_reg,
+                default: None,
+            });
+        } else {
+            translate_expr(
+                program,
+                Some(self.tables),
+                self.filter,
+                filter_reg,
+                self.resolver,
+            )?;
+        }
+        program.emit_insn(Insn::IfNot {
+            reg: filter_reg,
+            target_pc: end,
+            jump_if_null: true,
+        });
+        Ok(Skip::ending_at(end))
+    }
+}
+
+/// Adds one row to the accumulator `into` of a function that only a window
+/// can have, such as `row_number`. `args` are the arguments of the row.
+///
+/// Sites: a row that enters the frame of a window (`window.rs`).
+pub struct WindowFunctionStep {
+    pub func: WindowFunc,
+    pub args: Option<Vals>,
+    pub into: Val,
+}
+
+impl Operation for WindowFunctionStep {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::AggStep {
+            data: Box::new(AggStepData {
+                acc_reg: self.into.reg,
+                // A function with no argument does not read the column.
+                col: self.args.map_or(0, |args| args.start),
+                delimiter: 0,
+                func: AccumulatorFunc::Window(self.func),
+                collation: CollationSeq::BINARY,
+                minmax_keeps_best_reg: None,
+            }),
+        });
+    }
+}
+
+/// Takes one row back out of the accumulator `from`. `args` are the
+/// arguments of that row.
+///
+/// Sites: a row that leaves the frame of a window (`window.rs`).
+pub struct AccumulatorInverse {
+    pub func: AccumulatorFunc,
+    pub args: Option<Vals>,
+    pub from: Val,
+}
+
+impl Operation for AccumulatorInverse {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::AggInverse {
+            acc_reg: self.from.reg,
+            col: self.args.map_or(0, |args| args.start),
+            delimiter: 0,
+            func: self.func,
+        });
+    }
+}
+
+/// Writes the result of the function for the rows that the accumulator
+/// holds now to `into`. The accumulator keeps its state, so more rows can
+/// enter and leave it.
+///
+/// Sites: the result of a window function for one row (`window.rs`).
+pub struct AccumulatorValue {
+    pub func: AccumulatorFunc,
+    pub accumulator: Val,
+    pub into: Val,
+}
+
+impl Operation for AccumulatorValue {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::AggValue {
+            acc_reg: self.accumulator.reg,
+            dest_reg: self.into.reg,
+            func: self.func,
+        });
+    }
+}
+
+/// Writes the result of the function to `into` and clears the accumulator.
+///
+/// This is not [`AggregateFinal`], which leaves the result in the
+/// accumulator. Sites: a window with an EXCLUDE clause, which computes each
+/// function again for each row (`window.rs`).
+pub struct TakeAccumulatorResult {
+    pub func: AccumulatorFunc,
+    pub accumulator: Val,
+    pub into: Val,
+}
+
+impl Operation for TakeAccumulatorResult {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::AggFinal {
+            register: self.accumulator.reg,
+            func: self.func,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: self.accumulator.reg,
+            dst_reg: self.into.reg,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::Null {
+            dest: self.accumulator.reg,
+            dest_end: None,
+        });
     }
 }
 

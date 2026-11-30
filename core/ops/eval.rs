@@ -9,6 +9,7 @@ use crate::{
     ast,
     security::permission::PermissionDenied,
     translate::{
+        collate::CollationSeq,
         emitter::Resolver,
         expr::{
             translate_condition_expr, translate_expr, translate_expr_no_constant_opt,
@@ -16,9 +17,25 @@ use crate::{
         },
         plan::TableReferences,
     },
-    vdbe::{builder::ProgramBuilder, insn::Insn},
+    vdbe::{
+        builder::ProgramBuilder,
+        insn::{CmpInsFlags, Insn},
+    },
     Result,
 };
+use std::borrow::Cow;
+
+/// Says that the value of `expr` is in `val` from here on. Code that
+/// computes an expression equal to `expr` then reads `val`, when the cache
+/// of the resolver is on.
+///
+/// This is the environment of section 4 of `SPEC.md` in its smallest form.
+/// Sites: the results of the functions of a window and the columns that a
+/// window carries from its source, which the outer query reads
+/// (`window.rs`).
+pub fn bind_expr<'a>(resolver: &mut Resolver<'a>, expr: Cow<'a, ast::Expr>, val: Val) {
+    resolver.cache_expr_reg(expr, val.reg, false);
+}
 
 /// Whether the program may compute a constant expression once, after all
 /// other instructions.
@@ -132,5 +149,70 @@ impl Operation for JumpUnless<'_, '_, '_> {
         )?;
         program.preassign_label_to_next_insn(passed);
         Ok(())
+    }
+}
+
+/// How [`JumpIf`] compares its two values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Is {
+    Greater,
+    GreaterOrEqual,
+    LessOrEqual,
+    Equal,
+}
+
+/// Jumps to `to` when `lhs` compares to `rhs` as `is` says. The values are
+/// numbers that the statement made, such as rowids and counts. So the
+/// comparison has no affinity, and a NULL does not jump.
+///
+/// Sites: the tests of a window on its frame offsets, on the rowids of its
+/// buffer cursors and on the rowids of the frame of an EXCLUDE clause
+/// (`window.rs`).
+pub struct JumpIf {
+    pub lhs: Val,
+    pub is: Is,
+    pub rhs: Val,
+    pub to: Target,
+}
+
+impl Operation for JumpIf {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let lhs = self.lhs.reg;
+        let rhs = self.rhs.reg;
+        let target_pc = self.to.label;
+        let flags = CmpInsFlags::default();
+        let collation = CollationSeq::for_internal_values();
+        program.emit_insn(match self.is {
+            Is::Greater => Insn::Gt {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            },
+            Is::GreaterOrEqual => Insn::Ge {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            },
+            Is::LessOrEqual => Insn::Le {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            },
+            Is::Equal => Insn::Eq {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            },
+        });
     }
 }

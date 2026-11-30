@@ -7,6 +7,11 @@
 //! - [`SortRows`], which sorts the rows of an index and sends them to a
 //!   query destination, with OFFSET and LIMIT.
 //!
+//! The handle [`TempTable`] is a cursor on a temporary table.
+//! [`OpenTempTable`] makes the table, [`OpenSecondCursor`] gives one more
+//! cursor on it, and [`AppendRow`], [`DeleteRowUnderCursor`] and
+//! [`ClearTempTable`] change its rows.
+//!
 //! A query destination (`QueryDestination` of `plan.rs`) holds the cursor
 //! number of its index, because the code that emits a result row reads it.
 //! [`TempIndex::destination`] gives the destination of a handle, so a site
@@ -14,12 +19,16 @@
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{state::Counter, val::Vals, Operation};
+use super::{
+    state::{Cell, Counter},
+    val::{OpenCursor, Vals},
+    Operation,
+};
 use crate::{
     alloc::TursoIteratorExt,
     ast::SortOrder,
     emit_explain,
-    schema::{Index, PseudoCursorType},
+    schema::{BTreeTable, Index, PseudoCursorType},
     sync::Arc,
     translate::{
         collate::CollationSeq,
@@ -31,7 +40,7 @@ use crate::{
     turso_assert_eq,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
-        insn::{Insn, SorterOpenData},
+        insn::{to_u32, InsertFlags, Insn, SorterOpenData},
     },
     Result,
 };
@@ -491,5 +500,140 @@ impl Operation for ForwardSortedRows<'_> {
         });
         program.preassign_label_to_next_insn(sort_loop_end);
         Ok(())
+    }
+}
+
+/// A cursor on a temporary table of the statement. The table lives as long
+/// as the statement. Several cursors can be open on one table, each with a
+/// position of its own.
+#[derive(Debug, Clone)]
+pub struct TempTable {
+    cursor: usize,
+    table: Arc<BTreeTable>,
+}
+
+impl TempTable {
+    /// The cursor, for an operation that moves it or reads its row.
+    pub fn cursor(&self) -> OpenCursor {
+        OpenCursor {
+            cursor: self.cursor,
+        }
+    }
+}
+
+/// Opens a new temporary table with the columns of `0`, and gives the
+/// cursor that owns it.
+///
+/// Sites: the row buffer of a window, which holds the rows of the current
+/// partition (`window.rs`).
+pub struct OpenTempTable(pub Arc<BTreeTable>);
+
+impl Operation for OpenTempTable {
+    type Output = TempTable;
+
+    fn lower(self, program: &mut ProgramBuilder) -> TempTable {
+        let cursor = program.alloc_cursor_id(CursorType::BTreeTable(self.0.clone()));
+        program.emit_insn(Insn::OpenEphemeral {
+            cursor_id: cursor,
+            is_table: true,
+        });
+        TempTable {
+            cursor,
+            table: self.0,
+        }
+    }
+}
+
+/// Opens one more cursor on the table of `0`, and gives it. The new cursor
+/// has a position of its own.
+///
+/// Sites: the cursors of the row buffer of a window: the one that writes,
+/// the ones at the two ends of the frame, and the one that looks up a row
+/// (`window.rs`).
+pub struct OpenSecondCursor<'a>(pub &'a TempTable);
+
+impl Operation for OpenSecondCursor<'_> {
+    type Output = TempTable;
+
+    fn lower(self, program: &mut ProgramBuilder) -> TempTable {
+        let table = self.0.table.clone();
+        let cursor = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
+        program.emit_insn(Insn::OpenDup {
+            original_cursor_id: self.0.cursor,
+            new_cursor_id: cursor,
+        });
+        TempTable { cursor, table }
+    }
+}
+
+/// Adds the row `row` at the end of the table, through the cursor `table`.
+/// `rowid` gets the rowid of the new row.
+///
+/// Sites: a source row of a window, which goes into the row buffer
+/// (`window.rs`).
+pub struct AppendRow<'a> {
+    pub table: &'a TempTable,
+    pub row: Vals,
+    pub rowid: Cell,
+}
+
+impl Operation for AppendRow<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let record = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(self.row.start),
+            count: to_u32(self.row.count),
+            dest_reg: to_u32(record),
+            index_name: None,
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::NewRowid {
+            cursor: self.table.cursor,
+            rowid_reg: self.rowid.reg(),
+            prev_largest_reg: 0,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: self.table.cursor,
+            key_reg: self.rowid.reg(),
+            record_reg: record,
+            flag: InsertFlags::new().require_seek(),
+            table_name: self.table.table.name.clone(),
+        });
+    }
+}
+
+/// Deletes the row that the cursor is on.
+///
+/// Sites: a row of the buffer of a window that no later frame holds
+/// (`window.rs`).
+pub struct DeleteRowUnderCursor<'a>(pub &'a TempTable);
+
+impl Operation for DeleteRowUnderCursor<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Delete {
+            cursor_id: self.0.cursor,
+            table_name: self.0.table.name.clone(),
+            is_part_of_update: false,
+        });
+    }
+}
+
+/// Removes each row of the table. The cursors stay open.
+///
+/// Sites: the row buffer of a window, at the end of a partition
+/// (`window.rs`).
+pub struct ClearTempTable<'a>(pub &'a TempTable);
+
+impl Operation for ClearTempTable<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::ResetSorter {
+            cursor_id: self.0.cursor,
+        });
     }
 }

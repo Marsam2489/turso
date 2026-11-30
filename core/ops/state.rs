@@ -7,8 +7,12 @@
 //!   [`SkipWhenTrue`] and [`LeaveWhenSet`];
 //! - [`Counter`], with [`DeclareCounter`], [`InitLimit`], [`InitOffset`], [`SkipWhenLimitIsZero`]
 //!   and [`SkipOffsetRow`];
-//! - [`PreviousKey`], with [`DeclareKey`], [`ForgetKey`], [`WhenKeyChanges`]
-//!   and [`RememberKey`].
+//! - [`PreviousKey`], with [`DeclareKey`], [`ForgetKey`], [`WhenKeyChanges`],
+//!   [`RememberKey`], [`BranchOnKeys`] and [`KeepKey`];
+//! - [`Cell`], with [`DeclareCell`], [`EmptyCell`] and [`JumpWhenFilled`].
+//!
+//! [`SetCount`], [`CountOne`] and [`SubtractFrom`] change a [`Counter`]
+//! that is not a LIMIT or an OFFSET.
 //!
 //! A test that jumps forward over a part of the program gives a [`Skip`].
 //! The site emits the part and ends it with [`EndSkip`], and does not see
@@ -35,6 +39,20 @@ use crate::{
 #[must_use = "EndSkip must end the part that the test jumps over"]
 pub struct Skip {
     end: BranchOffset,
+}
+
+impl Skip {
+    /// A part that ends at `end`, for the lowering of a test in another
+    /// file of this folder.
+    pub(super) fn ending_at(end: BranchOffset) -> Self {
+        Self { end }
+    }
+
+    /// The label of the end of the part, for the lowering of an operation
+    /// in another file of this folder that ends the part itself.
+    pub(super) fn end(&self) -> BranchOffset {
+        self.end
+    }
 }
 
 /// Ends the part that the test of `0` jumps over.
@@ -195,6 +213,11 @@ impl Counter {
     /// another file of this folder.
     pub(super) fn reg(self) -> usize {
         self.reg
+    }
+
+    /// The value of the counter, for an operation that only reads it.
+    pub fn value(self) -> Val {
+        Val { reg: self.reg }
     }
 }
 
@@ -364,7 +387,9 @@ impl Operation for SkipWhenLimitIsZero {
 /// row.
 ///
 /// Sites: the one row of an aggregate query without GROUP BY
-/// (`aggregation.rs`).
+/// (`aggregation.rs`). A window uses it for a frame offset of ROWS or
+/// GROUPS: the counter holds the rows that an operation on the frame still
+/// waits, and `to` is the place after that operation (`window.rs`).
 pub struct SkipOffsetRow {
     pub offset: Counter,
     pub to: Target,
@@ -382,12 +407,153 @@ impl Operation for SkipOffsetRow {
     }
 }
 
+/// Sets the counter to the number `to`.
+///
+/// Sites: the counts of a window that start again for each partition: the
+/// rows that entered and left the frame, and the first and last rowid of
+/// the frame of an EXCLUDE clause (`window.rs`).
+pub struct SetCount {
+    pub counter: Counter,
+    pub to: i64,
+}
+
+impl Operation for SetCount {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Integer {
+            value: self.to,
+            dest: self.counter.reg,
+        });
+    }
+}
+
+/// Adds 1 to the counter.
+///
+/// Sites: the counts of a window, for a row that enters or leaves the frame
+/// (`window.rs`).
+pub struct CountOne(pub Counter);
+
+impl Operation for CountOne {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::AddImm {
+            register: self.0.reg,
+            value: 1,
+        });
+    }
+}
+
+/// Sets `counter` to `from` minus `counter`.
+///
+/// Sites: a window whose frame is `N FOLLOWING AND M FOLLOWING`. The rows
+/// leave the frame M - N rows after they enter it, so the start offset
+/// becomes the difference of the two offsets (`window.rs`).
+pub struct SubtractFrom {
+    pub counter: Counter,
+    pub from: Counter,
+}
+
+impl Operation for SubtractFrom {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Subtract {
+            lhs: self.from.reg,
+            rhs: self.counter.reg,
+            dest: self.counter.reg,
+        });
+    }
+}
+
+/// A place for one value that the statement fills and empties while it
+/// runs. An empty cell holds NULL.
+#[derive(Debug, Clone, Copy)]
+pub struct Cell {
+    reg: usize,
+}
+
+impl Cell {
+    /// The register of the cell, for the lowering of an operation in
+    /// another file of this folder.
+    pub(super) fn reg(self) -> usize {
+        self.reg
+    }
+
+    /// The value of the cell, for an operation that only reads it.
+    pub fn value(self) -> Val {
+        Val { reg: self.reg }
+    }
+}
+
+/// Gives a new cell. It has no value until an [`EmptyCell`] or an
+/// operation that fills it runs.
+pub struct DeclareCell;
+
+impl Operation for DeclareCell {
+    type Output = Cell;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Cell {
+        Cell {
+            reg: program.alloc_register(),
+        }
+    }
+}
+
+/// Empties the cell.
+///
+/// Sites: the rowid of the last row that a window put in its buffer. The
+/// cell is empty before the first row of each partition (`window.rs`).
+pub struct EmptyCell(pub Cell);
+
+impl Operation for EmptyCell {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Null {
+            dest: self.0.reg,
+            dest_end: None,
+        });
+    }
+}
+
+/// Jumps to `to` when the cell holds a value.
+///
+/// Sites: the test "this is not the first row of the partition" of a
+/// window (`window.rs`).
+pub struct JumpWhenFilled {
+    pub cell: Cell,
+    pub to: Target,
+}
+
+impl Operation for JumpWhenFilled {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::NotNull {
+            reg: self.cell.reg,
+            target_pc: self.to.label,
+        });
+    }
+}
+
 /// The key of the previous row, for a loop that must see when the key
 /// changes.
 #[derive(Debug, Clone, Copy)]
 pub struct PreviousKey {
     start: usize,
     count: usize,
+}
+
+impl PreviousKey {
+    /// The values of the key, for an operation that only reads them.
+    pub fn values(self) -> Vals {
+        Vals {
+            start: self.start,
+            count: self.count,
+        }
+    }
 }
 
 /// Gives the place for a key of `0` columns. It has no value until a
@@ -487,6 +653,93 @@ impl Operation for RememberKey {
             source_reg: self.current.start,
             dest_reg: self.previous.start,
             count: self.previous.count,
+        });
+    }
+}
+
+/// Which of its two keys [`BranchOnKeys`] gives to the comparison first.
+/// The comparison only asks whether the keys are equal, so the order
+/// changes the instruction and not the result.
+pub enum KeyOperands {
+    /// `a`, then `b`. Sites: the PARTITION BY key of a window.
+    AsGiven,
+    /// The key whose registers come first in the program, then the other.
+    /// Sites: the ORDER BY keys of a window.
+    LowerRegisterFirst,
+}
+
+/// Compares two keys, and jumps to `same` when they are equal and to
+/// `different` when they are not. The program does not continue after this
+/// operation, so the site places one of the two targets here.
+///
+/// This is not [`WhenKeyChanges`]: the site holds both targets, because
+/// other tests jump to them too, and it decides what a change of the key
+/// does. Sites: the PARTITION BY key and the ORDER BY keys (the peers) of a
+/// window (`window.rs`).
+pub struct BranchOnKeys {
+    pub a: Vals,
+    pub b: Vals,
+    /// The collation of each column of the keys.
+    pub columns: Vec<KeyInfo>,
+    pub operands: KeyOperands,
+    pub same: Target,
+    pub different: Target,
+}
+
+impl Operation for BranchOnKeys {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        turso_assert_eq!(
+            self.a.count,
+            self.b.count,
+            "both keys have the same columns"
+        );
+        let (first, second) = match self.operands {
+            KeyOperands::AsGiven => (self.a.start, self.b.start),
+            KeyOperands::LowerRegisterFirst => (
+                self.a.start.min(self.b.start),
+                self.a.start.max(self.b.start),
+            ),
+        };
+        program.emit_insn(Insn::Compare {
+            start_reg_a: first,
+            start_reg_b: second,
+            count: self.a.count,
+            key_info: self.columns,
+        });
+        program.emit_insn(Insn::Jump {
+            target_pc_lt: self.different.label,
+            target_pc_eq: self.same.label,
+            target_pc_gt: self.different.label,
+        });
+    }
+}
+
+/// Copies the key of the current row to the key of the previous row. The
+/// registers of the current key keep their value.
+///
+/// This is not [`RememberKey`], which moves the key. Sites: the PARTITION
+/// BY key and the ORDER BY keys of a window, whose current key is read
+/// again after the copy (`window.rs`).
+pub struct KeepKey {
+    pub previous: PreviousKey,
+    pub current: Vals,
+}
+
+impl Operation for KeepKey {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        turso_assert_eq!(
+            self.previous.count,
+            self.current.count,
+            "both keys have the same columns"
+        );
+        program.emit_insn(Insn::Copy {
+            src_reg: self.current.start,
+            dst_reg: self.previous.start,
+            extra_amount: self.previous.count - 1,
         });
     }
 }

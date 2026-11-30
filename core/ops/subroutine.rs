@@ -111,6 +111,14 @@ pub enum Entry {
     /// subquery that is not in FROM and that can run again
     /// (`subquery.rs`).
     RunsInPlaceFirst,
+    /// A [`Call`] runs the body, and the program runs into it the last
+    /// time, after the loop that holds the calls. The body ends with
+    /// [`ReturnOrContinue`]. The lowering forgets the caller on the path
+    /// that runs into the body, so that the return continues after the
+    /// body. Sites: the flush of the row buffer of a window, which each
+    /// change of partition calls and which the end of the source rows runs
+    /// into (`window.rs`).
+    RunsInPlaceLast,
 }
 
 /// Starts the body of the subroutine here. The site emits the body after
@@ -133,6 +141,12 @@ impl Operation for BeginSub {
                     dest: self.sub.return_reg,
                     dest_end: None,
                 });
+            }
+            Entry::RunsInPlaceLast => {
+                // A call jumps to the label, which is after this
+                // instruction. Only the path that runs into the body
+                // clears the return address.
+                ForgetCaller(self.sub).lower(program);
             }
         }
         program.preassign_label_to_next_insn(self.sub.label);

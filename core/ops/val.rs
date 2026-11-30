@@ -1,7 +1,10 @@
 //! A value in a register of its own, for later operations to name.
 
 use super::{row::Value, Operation};
-use crate::{turso_assert, turso_assert_eq, vdbe::builder::ProgramBuilder};
+use crate::{
+    turso_assert, turso_assert_eq,
+    vdbe::{builder::ProgramBuilder, insn::Insn},
+};
 
 /// A value that an earlier operation made, for a later operation to name.
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +126,64 @@ impl Vals {
     /// down.
     pub fn seam_from_registers(start: usize, count: usize) -> Self {
         Self { start, count }
+    }
+
+    /// The value at `index`.
+    pub fn at(self, index: usize) -> Val {
+        turso_assert!(index < self.count, "the index is inside the values");
+        Val {
+            reg: self.start + index,
+        }
+    }
+
+    /// The first `count` values.
+    pub fn first(self, count: usize) -> Vals {
+        turso_assert!(count <= self.count, "the part is inside the values");
+        Vals {
+            start: self.start,
+            count,
+        }
+    }
+}
+
+/// Gives `0` new registers that follow each other and that have no value
+/// yet, and their handle. Later operations write them.
+///
+/// Sites: the registers of a window: the accumulators and the results of
+/// its functions, the columns that it carries from its source to the outer
+/// query, and the ORDER BY values of the source row (`window.rs`).
+pub struct DeclareVals(pub usize);
+
+impl Operation for DeclareVals {
+    type Output = Vals;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Vals {
+        Vals {
+            start: program.alloc_registers(self.0),
+            count: self.0,
+        }
+    }
+}
+
+/// Copies the value `from` to the register of `into`.
+///
+/// Sites: the ORDER BY values of the source row of a window, which stand in
+/// the order of the source columns and are copied into the order of the
+/// ORDER BY terms (`window.rs`).
+pub struct CopyVal {
+    pub from: Val,
+    pub into: Val,
+}
+
+impl Operation for CopyVal {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Copy {
+            src_reg: self.from.reg,
+            dst_reg: self.into.reg,
+            extra_amount: 0,
+        });
     }
 }
 

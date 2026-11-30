@@ -5,7 +5,7 @@ pub use crate::ops::aggregate::AggArgumentSource;
 use crate::{
     function::AggFunc,
     ops::{
-        aggregate::{AccumulatorStep, AggregateFinal, AggregateRowStep, BestRow, Duplicate},
+        aggregate::{AggregateFinal, AggregateRowStep, BestRow, Duplicate},
         state::{Counter, EndSkip, SkipOffsetRow, SkipWhenTrue},
         subroutine::{Call, Sub},
         Scope, Target, Val, Vals,
@@ -420,39 +420,4 @@ pub(crate) fn open_aggregate_sorter(
         data: Box::new(data),
     });
     Ok(())
-}
-
-/// One step of an aggregate function, for hand-written code that owns the
-/// accumulator register. See [`AccumulatorStep`].
-///
-/// This is distinct from the final step, which is called after a single group has been entirely accumulated,
-/// and the actual result value of the aggregation is materialized.
-///
-/// Ungrouped aggregation is a special case of grouped aggregation that involves a single group.
-///
-/// Examples:
-/// * In `SELECT SUM(price) FROM t`, `price` is evaluated for each row and added to the accumulator.
-/// * In `SELECT product_category, SUM(price) FROM t GROUP BY product_category`, `price` is evaluated for
-///   each row in the group and added to that group’s accumulator.
-pub fn translate_aggregation_step(
-    program: &mut ProgramBuilder,
-    referenced_tables: &TableReferences,
-    agg_arg_source: AggArgumentSource,
-    target_register: usize,
-    resolver: &Resolver,
-    // For `percentile_cont` / `percentile_disc`: register pre-evaluated by
-    // `InitLoop::emit`. `None` for any other aggregate.
-    fraction_reg: Option<usize>,
-    // For min() and max(): `AggStepData::minmax_keeps_best_reg`.
-    minmax_keeps_best_reg: Option<usize>,
-) -> Result<usize> {
-    Scope::new(program).run(AccumulatorStep {
-        tables: referenced_tables,
-        args: agg_arg_source,
-        into: Val::seam_from_register(target_register),
-        resolver,
-        fraction: fraction_reg.map(Val::seam_from_register),
-        best_row: minmax_keeps_best_reg.map(Val::seam_from_register),
-    })?;
-    Ok(target_register)
 }

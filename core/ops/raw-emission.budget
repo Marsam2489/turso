@@ -51,4 +51,3 @@
 9 core/translate/trigger_exec.rs
 24 core/translate/upsert.rs
 24 core/translate/values.rs
-282 core/translate/window.rs
