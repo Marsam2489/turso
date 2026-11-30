@@ -1,7 +1,10 @@
 use super::*;
 use crate::ops::{
     function_call::{CallFunctionOnValues, Computed},
-    operator::{ApplyOperator, TwoValueOperator},
+    operator::{
+        ApplyOperator, Comparison, JumpWhen, Nulls, Relation, TwoValueOperator, WhenUnknown,
+    },
+    row_write::Target,
     Scope, Val,
 };
 use std::borrow::Cow;
@@ -200,11 +203,6 @@ pub(super) fn emit_binary_expr_row_valued(
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
 ) -> Result<()> {
-    enum RowOrderingOp {
-        Less,
-        Greater,
-    }
-
     let metadata = ExprContext::new(referenced_tables, resolver);
     let mut emit_eq = |result_reg: usize, null_eq: bool| -> Result<()> {
         let null_seen_reg = if null_eq {
@@ -223,16 +221,21 @@ pub(super) fn emit_binary_expr_row_valued(
             let next_label = program.allocate_label();
             let (affinity, collation) =
                 row_component_affinity_collation(lhs_expr, rhs_expr, i, &metadata)?;
-            program.emit_insn(Insn::Eq {
-                lhs: lhs_start + i,
-                rhs: rhs_start + i,
-                target_pc: next_label,
-                flags: if null_eq {
-                    CmpInsFlags::default().null_eq().with_affinity(affinity)
-                } else {
-                    CmpInsFlags::default().with_affinity(affinity)
+            Scope::new(program).run(JumpWhen {
+                comparison: Comparison {
+                    relation: Relation::Eq,
+                    lhs: Val::seam_from_register(lhs_start + i),
+                    rhs: Val::seam_from_register(rhs_start + i),
+                    affinity,
+                    collation,
+                    nulls: if null_eq {
+                        Nulls::Equal
+                    } else {
+                        Nulls::Unknown
+                    },
                 },
-                collation,
+                target: Target::seam_from_label(next_label),
+                when_unknown: WhenUnknown::FallThrough,
             });
             if null_eq {
                 program.emit_insn(Insn::Integer {
@@ -289,7 +292,7 @@ pub(super) fn emit_binary_expr_row_valued(
     };
 
     let emit_order =
-        |program: &mut ProgramBuilder, order_op: RowOrderingOp, include_eq: bool| -> Result<()> {
+        |program: &mut ProgramBuilder, ordering: Relation, include_eq: bool| -> Result<()> {
             let done_label = program.allocate_label();
             let null_result_label = program.allocate_label();
             for i in 0..arity {
@@ -306,34 +309,28 @@ pub(super) fn emit_binary_expr_row_valued(
                     reg: rhs,
                     target_pc: null_result_label,
                 });
-                program.emit_insn(Insn::Eq {
-                    lhs,
-                    rhs,
-                    target_pc: next_cmp_label,
-                    flags: CmpInsFlags::default().with_affinity(aff),
+                let equal = Comparison {
+                    relation: Relation::Eq,
+                    lhs: Val::seam_from_register(lhs),
+                    rhs: Val::seam_from_register(rhs),
+                    affinity: aff,
                     collation,
+                    nulls: Nulls::Unknown,
+                };
+                Scope::new(program).run(JumpWhen {
+                    comparison: equal,
+                    target: Target::seam_from_label(next_cmp_label),
+                    when_unknown: WhenUnknown::FallThrough,
                 });
                 let true_label = program.allocate_label();
-                match order_op {
-                    RowOrderingOp::Less => {
-                        program.emit_insn(Insn::Lt {
-                            lhs,
-                            rhs,
-                            target_pc: true_label,
-                            flags: CmpInsFlags::default().with_affinity(aff),
-                            collation,
-                        });
-                    }
-                    RowOrderingOp::Greater => {
-                        program.emit_insn(Insn::Gt {
-                            lhs,
-                            rhs,
-                            target_pc: true_label,
-                            flags: CmpInsFlags::default().with_affinity(aff),
-                            collation,
-                        });
-                    }
-                }
+                Scope::new(program).run(JumpWhen {
+                    comparison: Comparison {
+                        relation: ordering,
+                        ..equal
+                    },
+                    target: Target::seam_from_label(true_label),
+                    when_unknown: WhenUnknown::FallThrough,
+                });
                 program.emit_insn(Insn::Integer {
                     value: 0,
                     dest: target_register,
@@ -378,10 +375,10 @@ pub(super) fn emit_binary_expr_row_valued(
             emit_eq(target_register, true)?;
             invert_boolean_register(program, target_register);
         }
-        ast::Operator::Less => emit_order(program, RowOrderingOp::Less, false)?,
-        ast::Operator::LessEquals => emit_order(program, RowOrderingOp::Less, true)?,
-        ast::Operator::Greater => emit_order(program, RowOrderingOp::Greater, false)?,
-        ast::Operator::GreaterEquals => emit_order(program, RowOrderingOp::Greater, true)?,
+        ast::Operator::Less => emit_order(program, Relation::Lt, false)?,
+        ast::Operator::LessEquals => emit_order(program, Relation::Lt, true)?,
+        ast::Operator::Greater => emit_order(program, Relation::Gt, false)?,
+        ast::Operator::GreaterEquals => emit_order(program, Relation::Gt, true)?,
         _ => crate::bail_parse_error!("row value misused"),
     }
     Ok(())
@@ -758,23 +755,19 @@ pub(super) fn emit_binary_condition_insn(
         opposite_op
     };
 
-    // Set the "jump if NULL" flag when the NULL target matches the jump target.
-    // When jump_if_condition_is_true: we jump on true, so set jump_if_null when NULL should also jump (e.g. CHECK constraints in integrity_check).
-    // When !jump_if_condition_is_true: we jump on false, so set jump_if_null when NULL should also jump (standard SQL 3-valued logic).
-    let mut flags = CmpInsFlags::default().with_affinity(affinity);
-    if condition_metadata.jump_if_condition_is_true {
-        if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_true {
-            flags = flags.jump_if_null()
-        }
-    } else if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_false
-    {
-        flags = flags.jump_if_null()
-    };
-
     let target_pc = if condition_metadata.jump_if_condition_is_true {
         condition_metadata.jump_target_when_true
     } else {
         condition_metadata.jump_target_when_false
+    };
+    // An unknown comparison jumps when the NULL target is the jump target.
+    // When the jump is on true, this is for example a CHECK constraint in
+    // integrity_check. When the jump is on false, this is the three-valued
+    // logic of SQL.
+    let when_unknown = if condition_metadata.jump_target_when_null == target_pc {
+        WhenUnknown::Jump
+    } else {
+        WhenUnknown::FallThrough
     };
 
     // For conditional jumps that don't have a clear "opposite op" (e.g. x+y), we check whether the result is nonzero/nonnull
@@ -795,6 +788,21 @@ pub(super) fn emit_binary_condition_insn(
         }
     };
 
+    if let Some((relation, nulls)) = Relation::of(&op_to_use) {
+        Scope::new(program).run(JumpWhen {
+            comparison: Comparison {
+                relation,
+                lhs: Val::seam_from_register(lhs),
+                rhs: Val::seam_from_register(rhs),
+                affinity,
+                collation: collation()?,
+                nulls,
+            },
+            target: Target::seam_from_label(target_pc),
+            when_unknown,
+        });
+        return Ok(());
+    }
     if let Some(operator) = TwoValueOperator::of(&op_to_use) {
         Scope::new(program).run(ApplyOperator {
             operator,
@@ -807,78 +815,6 @@ pub(super) fn emit_binary_condition_insn(
     }
 
     match op_to_use {
-        ast::Operator::NotEquals => {
-            program.emit_insn(Insn::Ne {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Equals => {
-            program.emit_insn(Insn::Eq {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Less => {
-            program.emit_insn(Insn::Lt {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::LessEquals => {
-            program.emit_insn(Insn::Le {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Greater => {
-            program.emit_insn(Insn::Gt {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::GreaterEquals => {
-            program.emit_insn(Insn::Ge {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Is => {
-            program.emit_insn(Insn::Eq {
-                lhs,
-                rhs,
-                target_pc,
-                flags: flags.null_eq(),
-                collation: collation()?,
-            });
-        }
-        ast::Operator::IsNot => {
-            program.emit_insn(Insn::Ne {
-                lhs,
-                rhs,
-                target_pc,
-                flags: flags.null_eq(),
-                collation: collation()?,
-            });
-        }
         #[cfg(feature = "json")]
         op @ (ast::Operator::ArrowRight | ast::Operator::ArrowRightShift) => {
             let json_func = match op {

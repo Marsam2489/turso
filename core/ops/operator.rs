@@ -1,11 +1,17 @@
-//! The operators of an expression on values that are already computed.
+//! The operators of an expression on values that are already computed:
+//! an operator that is one instruction, and a comparison.
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
-use super::{val::Val, Operation};
+use super::{row_write::Target, val::Val, Operation};
 use crate::{
     ast,
-    vdbe::{builder::ProgramBuilder, insn::Insn},
+    translate::collate::CollationSeq,
+    vdbe::{
+        affinity::Affinity,
+        builder::ProgramBuilder,
+        insn::{CmpInsFlags, Insn},
+    },
 };
 
 /// An operator on two values that is one instruction.
@@ -74,4 +80,146 @@ impl Operation for ApplyOperator {
             TwoValueOperator::ShiftLeft => Insn::ShiftLeft { lhs, rhs, dest },
         });
     }
+}
+
+/// The relation that a comparison tests.
+#[derive(Clone, Copy)]
+pub enum Relation {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// What a comparison does with NULL.
+#[derive(Clone, Copy)]
+pub enum Nulls {
+    /// A comparison with NULL is unknown: it does not hold. Sites: `=`,
+    /// `<>`, `<`, `<=`, `>`, `>=`.
+    Unknown,
+    /// NULL is equal to NULL and not equal to each other value. Sites: IS
+    /// and IS NOT.
+    Equal,
+}
+
+impl Relation {
+    /// The relation and the NULL rule of a comparison operator. None for an
+    /// operator that is not a comparison.
+    pub fn of(op: &ast::Operator) -> Option<(Self, Nulls)> {
+        Some(match op {
+            ast::Operator::Equals => (Self::Eq, Nulls::Unknown),
+            ast::Operator::NotEquals => (Self::Ne, Nulls::Unknown),
+            ast::Operator::Less => (Self::Lt, Nulls::Unknown),
+            ast::Operator::LessEquals => (Self::Le, Nulls::Unknown),
+            ast::Operator::Greater => (Self::Gt, Nulls::Unknown),
+            ast::Operator::GreaterEquals => (Self::Ge, Nulls::Unknown),
+            ast::Operator::Is => (Self::Eq, Nulls::Equal),
+            ast::Operator::IsNot => (Self::Ne, Nulls::Equal),
+            _ => return None,
+        })
+    }
+}
+
+/// A comparison of two values. The affinity and the collation come from the
+/// expressions that the values are of: the registers do not carry them.
+#[derive(Clone, Copy)]
+pub struct Comparison {
+    pub relation: Relation,
+    pub lhs: Val,
+    pub rhs: Val,
+    /// The affinity that the values get before they are compared.
+    pub affinity: Affinity,
+    pub collation: CollationSeq,
+    pub nulls: Nulls,
+}
+
+/// What a jump on a comparison does when the comparison is unknown.
+#[derive(Clone, Copy)]
+pub enum WhenUnknown {
+    /// The next instruction runs.
+    FallThrough,
+    /// The jump is taken. Sites: a condition whose NULL target is its jump
+    /// target, for example a WHERE term, which jumps when it is not true.
+    Jump,
+}
+
+/// Jumps to `target` when `comparison` holds. Sites: a comparison as a
+/// condition, and each component of a comparison of two row values
+/// (`expr/binary.rs`).
+pub struct JumpWhen {
+    pub comparison: Comparison,
+    pub target: Target,
+    pub when_unknown: WhenUnknown,
+}
+
+impl Operation for JumpWhen {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let jump_if_null = matches!(self.when_unknown, WhenUnknown::Jump);
+        emit_comparison(program, &self.comparison, self.target.label, jump_if_null);
+    }
+}
+
+/// Emits the one instruction of a comparison.
+fn emit_comparison(
+    program: &mut ProgramBuilder,
+    comparison: &Comparison,
+    target_pc: crate::vdbe::BranchOffset,
+    jump_if_null: bool,
+) {
+    let mut flags = CmpInsFlags::default().with_affinity(comparison.affinity);
+    if jump_if_null {
+        flags = flags.jump_if_null();
+    }
+    if matches!(comparison.nulls, Nulls::Equal) {
+        flags = flags.null_eq();
+    }
+    let (lhs, rhs, collation) = (comparison.lhs.reg, comparison.rhs.reg, comparison.collation);
+    program.emit_insn(match comparison.relation {
+        Relation::Eq => Insn::Eq {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        Relation::Ne => Insn::Ne {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        Relation::Lt => Insn::Lt {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        Relation::Le => Insn::Le {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        Relation::Gt => Insn::Gt {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        Relation::Ge => Insn::Ge {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+    });
 }
