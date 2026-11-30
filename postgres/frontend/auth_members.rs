@@ -24,7 +24,7 @@ use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::table_rows::{
     ApplyToCatalog, ChangeCounts, DeleteRow, IfMissing, IndexKeys, InsertOrder, InsertRow,
-    OnDuplicate, OpenTable, OpenTableForWrite, Value as RowValue,
+    OnDuplicate, OpenTable, OpenTableForWrite, Rowid, Value as RowValue,
 };
 use turso_core::{
     CatalogApply, Connection, LimboError, Numeric, ProgramBuilder, Scope, Value, MAIN_DB_ID,
@@ -428,6 +428,7 @@ fn open_table(cx: &mut Scope<'_>, schema: &Schema) -> turso_core::Result<OpenTab
 fn insert_membership(cx: &mut Scope<'_>, table: &OpenTable, membership: &Membership) {
     let row = cx.run(InsertRow {
         table,
+        rowid: Rowid::New,
         values: vec![
             RowValue::Int(membership.role.get()),
             RowValue::Int(membership.member.get()),

@@ -27,7 +27,7 @@ use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::table_rows::{
     ApplyToCatalog, ChangeCounts, DeleteRow, IfMissing, IndexKeys, InsertOrder, InsertRow,
-    OnDuplicate, OpenTable, OpenTableForWrite, Value as RowValue,
+    OnDuplicate, OpenTable, OpenTableForWrite, Rowid, Value as RowValue,
 };
 use turso_core::{
     CatalogApply, Connection, LimboError, Numeric, ProgramBuilder, Scope, Value, MAIN_DB_ID,
@@ -308,6 +308,7 @@ pub(crate) fn translate_create_role(
     let table = open_authid_table(&mut cx, schema)?;
     let row = cx.run(InsertRow {
         table: &table,
+        rowid: Rowid::New,
         values: vec![
             RowValue::from(name),
             RowValue::from(false),

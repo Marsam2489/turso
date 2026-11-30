@@ -24,7 +24,6 @@ mod session;
 mod settings;
 mod statement;
 mod text;
-mod unique_index;
 mod unnest;
 
 pub use catalog::PostgresDialect;

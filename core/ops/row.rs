@@ -1,7 +1,7 @@
 //! A result row whose values the translator knows, or that one instruction
 //! gives.
 
-use super::Operation;
+use super::{val::Val, Operation};
 use crate::{
     storage::wal::CheckpointMode,
     turso_assert, turso_assert_eq,
@@ -38,6 +38,13 @@ pub enum Value {
     Int64(i64),
     Text(String),
     Null,
+    /// A copy of a value that an earlier operation made.
+    Of(Val),
+    /// The texts of the parts, joined from left to right. The first part is
+    /// written to the column, and each later part is joined to it there. A
+    /// part that is [`Value::Of`] is read where it is. Each other later part
+    /// gets a register of its own.
+    Concat(Vec<Value>),
     /// `columns` columns that one `Null` instruction fills.
     Nulls {
         columns: usize,
@@ -104,6 +111,8 @@ impl Value {
             | Self::Int64(_)
             | Self::Text(_)
             | Self::Null
+            | Self::Of(_)
+            | Self::Concat(_)
             | Self::Cookie { .. }
             | Self::PageCount { .. }
             | Self::JournalMode { .. }
@@ -113,7 +122,43 @@ impl Value {
 
     /// Writes the value to the registers from `dest`.
     pub(super) fn lower(self, program: &mut ProgramBuilder, dest: usize) {
+        let parts = match self {
+            Self::Concat(parts) => parts,
+            one => return one.lower_one(program, dest),
+        };
+        let mut parts = parts.into_iter();
+        let first = parts.next();
+        turso_assert!(first.is_some(), "a joined text has one part or more");
+        if let Some(first) = first {
+            first.lower(program, dest);
+        }
+        for part in parts {
+            turso_assert_eq!(part.columns(), 1, "a part of a text is one value");
+            let rhs = match part {
+                Self::Of(val) => val.reg,
+                part => {
+                    let reg = program.alloc_register();
+                    part.lower(program, reg);
+                    reg
+                }
+            };
+            program.emit_insn(Insn::Concat {
+                lhs: dest,
+                rhs,
+                dest,
+            });
+        }
+    }
+
+    /// Writes a value that one instruction gives.
+    fn lower_one(self, program: &mut ProgramBuilder, dest: usize) {
         program.emit_insn(match self {
+            Self::Concat(_) => unreachable!("lower writes a joined text"),
+            Self::Of(val) => Insn::Copy {
+                src_reg: val.reg,
+                dst_reg: dest,
+                extra_amount: 0,
+            },
             Self::Int(value) => Insn::Integer { value, dest },
             Self::Int64(value) => Insn::Int64 {
                 _p1: 0,

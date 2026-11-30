@@ -28,7 +28,7 @@ use turso_core::table_rows::{
     Action, ChangeCounts, ChangeRows, Each, IndexKeys, OnDuplicate, OpenTableForWrite, Overwrite,
     Set, Update, Value as RowValue,
 };
-use turso_core::{Connection, LimboError, ProgramBuilder, Result, Scope, Value, MAIN_DB_ID};
+use turso_core::{Connection, LimboError, Result, Scope, Value, MAIN_DB_ID};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
     SQLSTATE_WRONG_OBJECT_TYPE,
@@ -297,14 +297,13 @@ pub(crate) enum Dropped {
 /// Deletes the comments that go with what the running statement drops from
 /// the relation with oid `oid`.
 pub(crate) fn emit_delete_comments(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope<'_>,
     schema: &Schema,
     oid: i64,
     dropped: Dropped,
 ) -> Result<()> {
     let table_name = descriptions().name();
     let index_name = descriptions().key_index();
-    let mut cx = Scope::new(program);
     // A database that the frontend never opened writable has no stored
     // table, and so no comments.
     let Some(table) = cx.run(OpenTableForWrite {

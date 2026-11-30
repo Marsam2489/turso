@@ -11,9 +11,12 @@
 //! implemented.
 
 mod row;
+pub mod rowid_watermark;
 pub mod table_rows;
+mod val;
 
 pub use row::{EmitRow, RowBuffer, Value};
+pub use val::NewVal;
 
 use crate::vdbe::builder::ProgramBuilder;
 

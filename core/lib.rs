@@ -196,7 +196,7 @@ pub use numeric::{
     double::Double,
     Numeric,
 };
-pub use ops::{table_rows, Scope};
+pub use ops::{rowid_watermark, table_rows, NewVal, Scope};
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
 pub use security::roles::SessionRole;
 pub use statement::{

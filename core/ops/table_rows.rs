@@ -11,6 +11,8 @@
 //! - [`InsertRow`], a new row under a new rowid;
 //! - [`DeleteRow`], the delete of the row with a known rowid;
 //! - [`ChangeRows`], a scan that deletes or updates the rows that match;
+//! - [`ChangeFirstRow`], which deletes or updates one row that it finds by
+//!   its rowid or by a scan;
 //! - [`ApplyToCatalog`], which makes the change of a write in the in-memory
 //!   catalog too. It names its values as [`Val`] handles that the writes
 //!   return.
@@ -18,12 +20,14 @@
 //! The sites that are moved onto these operations emit the same bytecode as
 //! before. Where two sites did the same thing in two ways, the operation has
 //! an option with a name, and the doc comment of the option says which sites
-//! use it. The options have only the variants that a moved site uses. The
-//! doc comments name the variants that the other sites will need.
+//! use it. The options have only the variants that a moved site uses. Not
+//! each operation has a lowering for each variant: the doc comment of a
+//! field says which variants the operation takes.
 
 use std::sync::Arc;
 
 pub use super::row::Value;
+pub use super::val::Val;
 use super::Operation;
 use crate::{
     dialect::CatalogApply,
@@ -37,17 +41,11 @@ use crate::{
     CollationSeq, LimboError, Result, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
-/// A value that an earlier operation made, for a later operation to name.
-#[derive(Debug, Clone, Copy)]
-pub struct Val {
-    reg: usize,
-}
-
 /// A table that is open for writing, with all its indexes.
 pub struct OpenTable {
     table: Arc<BTreeTable>,
     db: usize,
-    cursor: usize,
+    pub(super) cursor: usize,
     indexes: Vec<OpenIndex>,
     /// The position of the column that is the rowid, if the table has one.
     rowid_alias: Option<usize>,
@@ -151,10 +149,22 @@ pub enum InsertOrder {
     /// The row first, then the check and the entry of each index. Sites:
     /// CREATE ROLE (`postgres/frontend/roles.rs`) and GRANT of a role
     /// (`auth_members.rs`).
-    ///
-    /// SQLite and `postgres/frontend/classes.rs` write the index entries
-    /// first. That order gets a variant when one of its sites moves here.
     RowThenIndexEntries,
+    /// The check and the entry of each index first, then the row, as SQLite
+    /// does. Sites: the class row of a new relation
+    /// (`postgres/frontend/classes.rs`).
+    IndexEntriesThenRow,
+}
+
+/// The rowid of a row that an insert adds.
+pub enum Rowid {
+    /// A new rowid, larger than each rowid of the table. Sites: the inserts
+    /// of `postgres/frontend/roles.rs` and `auth_members.rs`.
+    New,
+    /// A value that an earlier operation made. Sites: the class row of a
+    /// new relation (`postgres/frontend/classes.rs`), whose rowid is an oid
+    /// of [`super::rowid_watermark::NewRowidNeverReused`].
+    Is(Val),
 }
 
 /// Whether a write is in the change counts of the statement.
@@ -163,7 +173,8 @@ pub enum ChangeCounts {
     /// `postgres/frontend/roles.rs` and `auth_members.rs`.
     Counted,
     /// `changes()` does not count the row. Sites: the update of
-    /// `postgres/frontend/descriptions.rs`.
+    /// `postgres/frontend/descriptions.rs`, and the insert and the updates
+    /// of `classes.rs`.
     NotCounted,
 }
 
@@ -171,16 +182,19 @@ pub enum ChangeCounts {
 /// indexed columns of the row.
 pub enum OnDuplicate {
     /// The statement halts with this description and the code of a unique
-    /// constraint. Sites: the inserts of `postgres/frontend/roles.rs` and
-    /// `auth_members.rs`.
+    /// constraint. Sites: the inserts of `postgres/frontend/roles.rs`,
+    /// `auth_members.rs` and `classes.rs`, and the rename of a relation in
+    /// `classes.rs`.
     Halt(String),
     /// No check: the entry is added. For a statement that leaves no
     /// duplicate when it ends, but has one between two of its writes. Sites:
-    /// the update of `postgres/frontend/descriptions.rs`.
+    /// the update of `postgres/frontend/descriptions.rs`. Also for an update
+    /// that changes no indexed column, and so adds no entry: the updates of
+    /// `classes.rs` other than the rename.
     Unchecked,
 }
 
-/// Inserts a row under a new rowid, and its entry in each index.
+/// Inserts a row, and its entry in each index.
 ///
 /// The key of each index entry gets the value of each indexed column again,
 /// as a constant. It is not copied from the registers of the row.
@@ -188,6 +202,7 @@ pub enum OnDuplicate {
 /// `last_insert_rowid()` does not see the row.
 pub struct InsertRow<'t> {
     pub table: &'t OpenTable,
+    pub rowid: Rowid,
     /// One value for each column, in table order. The column that is the
     /// rowid has no value here: it gets the new rowid.
     pub values: Vec<Value>,
@@ -206,7 +221,7 @@ pub struct InsertedRow {
 }
 
 impl InsertedRow {
-    /// The new rowid.
+    /// The rowid of the row.
     pub fn rowid(&self) -> Val {
         self.rowid
     }
@@ -231,12 +246,18 @@ impl Operation for InsertRow<'_> {
     fn lower(self, program: &mut ProgramBuilder) -> InsertedRow {
         let table = self.table;
         let column_count = table.column_count();
-        let rowid_reg = program.alloc_register();
-        program.emit_insn(Insn::NewRowid {
-            cursor: table.cursor,
-            rowid_reg,
-            prev_largest_reg: 0,
-        });
+        let rowid_reg = match self.rowid {
+            Rowid::New => {
+                let rowid_reg = program.alloc_register();
+                program.emit_insn(Insn::NewRowid {
+                    cursor: table.cursor,
+                    rowid_reg,
+                    prev_largest_reg: 0,
+                });
+                rowid_reg
+            }
+            Rowid::Is(rowid) => rowid.reg,
+        };
 
         // The value of each column, at its position in the table. The
         // index keys need the values a second time.
@@ -256,47 +277,24 @@ impl Operation for InsertRow<'_> {
             "an insert has no more values than columns"
         );
 
-        let first_column_reg = program.alloc_registers(column_count);
-        for (column, value) in columns.iter().enumerate() {
-            let dest = first_column_reg + column;
-            match value {
-                Some(value) => lower_value(program, value.clone(), dest),
-                // The record stores NULL for the column that is the rowid.
-                None => program.emit_insn(Insn::Null {
-                    dest,
-                    dest_end: None,
-                }),
-            }
+        let mut flags = InsertFlags::new().skip_last_rowid();
+        if matches!(self.change_counts, ChangeCounts::NotCounted) {
+            flags = flags.skip_all_change_counts();
         }
-
-        match self.order {
+        let first_column_reg = match self.order {
             InsertOrder::RowThenIndexEntries => {
-                let mut flags = InsertFlags::new().skip_last_rowid();
-                if matches!(self.change_counts, ChangeCounts::NotCounted) {
-                    flags = flags.skip_all_change_counts();
-                }
+                let first_column_reg = lower_new_row_columns(program, &columns);
                 lower_write_row(program, table, first_column_reg, rowid_reg, flags);
-                for open_index in &table.indexes {
-                    let key_reg = program.alloc_registers(open_index.key_len());
-                    for (offset, index_column) in open_index.index.columns.iter().enumerate() {
-                        let value = columns[index_column.pos_in_table].clone();
-                        turso_assert!(
-                            value.is_some(),
-                            "an index of an internal table is not on the rowid"
-                        );
-                        if let Some(value) = value {
-                            lower_value(program, value, key_reg + offset);
-                        }
-                    }
-                    program.emit_insn(Insn::Copy {
-                        src_reg: rowid_reg,
-                        dst_reg: key_reg + open_index.index.columns.len(),
-                        extra_amount: 0,
-                    });
-                    lower_index_insert(program, open_index, key_reg, &self.on_duplicate);
-                }
+                lower_new_index_entries(program, table, &columns, rowid_reg, &self.on_duplicate);
+                first_column_reg
             }
-        }
+            InsertOrder::IndexEntriesThenRow => {
+                lower_new_index_entries(program, table, &columns, rowid_reg, &self.on_duplicate);
+                let first_column_reg = lower_new_row_columns(program, &columns);
+                lower_write_row(program, table, first_column_reg, rowid_reg, flags);
+                first_column_reg
+            }
+        };
 
         InsertedRow {
             rowid: Val { reg: rowid_reg },
@@ -307,16 +305,64 @@ impl Operation for InsertRow<'_> {
     }
 }
 
-/// What a delete does when the table has no row with the rowid.
+/// Writes the columns of a new row to new registers that follow each other,
+/// and gives the first register. `None` is the column that is the rowid.
+fn lower_new_row_columns(program: &mut ProgramBuilder, columns: &[Option<Value>]) -> usize {
+    let first_column_reg = program.alloc_registers(columns.len());
+    for (column, value) in columns.iter().enumerate() {
+        let dest = first_column_reg + column;
+        match value {
+            Some(value) => lower_value(program, value.clone(), dest),
+            // The record stores NULL for the column that is the rowid.
+            None => program.emit_insn(Insn::Null {
+                dest,
+                dest_end: None,
+            }),
+        }
+    }
+    first_column_reg
+}
+
+/// Adds the entry of a new row to each index of the table.
+fn lower_new_index_entries(
+    program: &mut ProgramBuilder,
+    table: &OpenTable,
+    columns: &[Option<Value>],
+    rowid_reg: usize,
+    on_duplicate: &OnDuplicate,
+) {
+    for open_index in &table.indexes {
+        let key_reg = program.alloc_registers(open_index.key_len());
+        for (offset, index_column) in open_index.index.columns.iter().enumerate() {
+            let value = columns[index_column.pos_in_table].clone();
+            turso_assert!(
+                value.is_some(),
+                "an index of an internal table is not on the rowid"
+            );
+            if let Some(value) = value {
+                lower_value(program, value, key_reg + offset);
+            }
+        }
+        program.emit_insn(Insn::Copy {
+            src_reg: rowid_reg,
+            dst_reg: key_reg + open_index.index.columns.len(),
+            extra_amount: 0,
+        });
+        lower_index_insert(program, open_index, key_reg, on_duplicate);
+    }
+}
+
+/// What a write does when the table has no row for it.
 pub enum IfMissing {
     /// The statement halts with this description. Sites: DROP ROLE
     /// (`postgres/frontend/roles.rs`), and REVOKE of a role and DROP ROLE
     /// (`auth_members.rs`). The in-memory catalog was loaded from the table,
     /// so the row must be there.
-    ///
-    /// `postgres/frontend/classes.rs` does nothing when the row is missing.
-    /// That gets a variant when it moves here.
     Halt(String),
+    /// The write does nothing, and the statement goes on. Sites:
+    /// [`ChangeFirstRow`] in `postgres/frontend/classes.rs`. A relation of
+    /// the engine has no class row.
+    Nothing,
 }
 
 /// Where the lowering takes the values of the indexed columns of a stored
@@ -332,6 +378,12 @@ pub enum IndexKeys {
     /// changes them there. Sites: [`ChangeRows`] in
     /// `postgres/frontend/descriptions.rs`.
     FromRow,
+    /// The site gives the values of some indexed columns, as for
+    /// [`IndexKeys::Known`]. The lowering copies the others from the
+    /// registers of the row, which it read in full. Sites:
+    /// [`ChangeFirstRow`] in `postgres/frontend/classes.rs`, which knows
+    /// the namespace of the relation and reads its name.
+    PartlyKnown(Vec<(usize, Value)>),
 }
 
 /// Deletes the row with the rowid `rowid`, and its entry in each index.
@@ -341,6 +393,7 @@ pub enum IndexKeys {
 pub struct DeleteRow<'t> {
     pub table: &'t OpenTable,
     pub rowid: Value,
+    /// Only [`IfMissing::Halt`] has a lowering here.
     pub if_missing: IfMissing,
     /// Only [`IndexKeys::Known`] has a lowering here.
     pub index_keys: IndexKeys,
@@ -374,6 +427,9 @@ impl Operation for DeleteRow<'_> {
                 on_error: None,
                 description_reg: None,
             }),
+            IfMissing::Nothing => {
+                panic!("no site deletes a row by rowid that can be missing")
+            }
         }
         program.preassign_label_to_next_insn(found);
 
@@ -454,18 +510,23 @@ pub struct Update {
 }
 
 pub enum Set {
-    /// The column at position `column` gets its value plus `amount`.
+    /// The column at position `column` gets its value plus `amount`. Only
+    /// [`ChangeRows`] has a lowering for it.
     Add { column: usize, amount: i64 },
+    /// The column at position `column` gets `value`. Only
+    /// [`ChangeFirstRow`] has a lowering for it.
+    To { column: usize, value: Value },
 }
 
 /// How an update stores the new row over the old one.
 pub enum Overwrite {
     /// An `Insert` under the same rowid, with no `Delete` before it, also
     /// in MVCC mode. Sites: `postgres/frontend/descriptions.rs`.
-    ///
-    /// `postgres/frontend/classes.rs` emits a `Delete` first in MVCC mode
-    /// and asks for a seek. That gets a variant when it moves here.
     InsertOnly,
+    /// In MVCC mode a `Delete` first, which ends the old version of the
+    /// row. The `Insert` asks for a seek in each mode. Sites:
+    /// `postgres/frontend/classes.rs`.
+    DeleteFirstInMvcc,
 }
 
 impl Operation for ChangeRows<'_> {
@@ -630,6 +691,7 @@ impl KeyImage<'_> {
                     register: self.key_reg + self.offset_of(column),
                     value: amount,
                 }),
+                Set::To { .. } => panic!("no scan of all rows sets a column to a value"),
             }
         }
         lower_index_insert(program, self.open_index, self.key_reg, &update.on_duplicate);
@@ -661,15 +723,294 @@ impl KeyImage<'_> {
                 program.emit_column_or_rowid(table.cursor, column, first_column_reg + column);
             }
         }
-        match update.overwrite {
-            Overwrite::InsertOnly => {
-                let mut flags = InsertFlags::new().skip_last_rowid();
-                if matches!(update.change_counts, ChangeCounts::NotCounted) {
-                    flags = flags.skip_all_change_counts();
+        lower_overwrite_row(
+            program,
+            table,
+            first_column_reg,
+            self.rowid_reg(),
+            update.overwrite,
+            update.change_counts,
+        );
+    }
+}
+
+/// How a [`ChangeFirstRow`] finds its row.
+pub enum Find {
+    /// The row with this rowid. Sites: ALTER ... OWNER TO
+    /// (`postgres/frontend/classes.rs`).
+    Rowid(Value),
+    /// A scan in rowid order that stops at the first row that passes each
+    /// test. Sites: the other writes of `postgres/frontend/classes.rs`. They
+    /// scan because the index of the table is not on the columns of the
+    /// tests.
+    FirstMatch {
+        tests: Vec<Test>,
+        constants: ConstantOrder,
+    },
+}
+
+/// A test of one column of a row. The tests of a [`Find::FirstMatch`] read
+/// their columns into one register, one after the other.
+pub enum Test {
+    /// The column at position `column` is equal to `value` under
+    /// `collation`. NULL is equal to nothing.
+    Equal {
+        column: usize,
+        value: Value,
+        collation: CollationSeq,
+    },
+    /// The column at position `column` is NULL.
+    IsNull { column: usize },
+}
+
+/// The order in which the constants of the tests of a scan are set, before
+/// the scan.
+pub enum ConstantOrder {
+    /// The constant of the last test first. Sites:
+    /// `postgres/frontend/classes.rs`. [`ChangeRows`] sets the constants of
+    /// its filter in the order of the filter.
+    LastTestFirst,
+}
+
+/// Finds one row, reads each of its columns, and deletes or updates it.
+///
+/// The rows that a [`Find::FirstMatch`] does not reach stay as they are,
+/// also when they pass the tests.
+pub struct ChangeFirstRow<'t> {
+    pub table: &'t OpenTable,
+    pub find: Find,
+    /// Only [`IfMissing::Nothing`] has a lowering here.
+    pub if_missing: IfMissing,
+    /// Only [`IndexKeys::PartlyKnown`] has a lowering here.
+    pub index_keys: IndexKeys,
+    /// An update changes the entry of each index that has a column of its
+    /// `set`. The entries of the other indexes stay.
+    pub action: Action,
+}
+
+impl Operation for ChangeFirstRow<'_> {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let table = self.table;
+        let IndexKeys::PartlyKnown(known) = self.index_keys else {
+            panic!("no site changes one row with index keys that are all known or all read");
+        };
+        turso_assert!(
+            matches!(self.if_missing, IfMissing::Nothing),
+            "no site halts when the one row to change is missing"
+        );
+
+        let loop_end = program.allocate_label();
+        let done = program.allocate_label();
+        let next = program.allocate_label();
+        let loop_start = match self.find {
+            Find::Rowid(rowid) => {
+                let rowid_reg = program.alloc_register();
+                lower_value(program, rowid, rowid_reg);
+                program.emit_insn(Insn::SeekRowid {
+                    cursor_id: table.cursor,
+                    src_reg: rowid_reg,
+                    target_pc: loop_end,
+                });
+                None
+            }
+            Find::FirstMatch { tests, constants } => {
+                let ConstantOrder::LastTestFirst = constants;
+                let mut constant_regs: Vec<Option<usize>> = vec![None; tests.len()];
+                for (position, test) in tests.iter().enumerate().rev() {
+                    if let Test::Equal { value, .. } = test {
+                        let reg = program.alloc_register();
+                        lower_value(program, value.clone(), reg);
+                        constant_regs[position] = Some(reg);
+                    }
                 }
-                lower_write_row(program, table, first_column_reg, self.rowid_reg(), flags);
+                program.emit_insn(Insn::Rewind {
+                    cursor_id: table.cursor,
+                    pc_if_empty: loop_end,
+                });
+                let loop_start = program.allocate_label();
+                program.preassign_label_to_next_insn(loop_start);
+                // One register for the columns of all tests: a test reads
+                // its column only to compare it.
+                let column_reg = program.alloc_register();
+                for (test, constant_reg) in tests.into_iter().zip(constant_regs) {
+                    match test {
+                        Test::Equal {
+                            column, collation, ..
+                        } => {
+                            program.emit_column_or_rowid(table.cursor, column, column_reg);
+                            program.emit_insn(Insn::Ne {
+                                lhs: column_reg,
+                                rhs: constant_reg.expect("an equality test has a constant"),
+                                target_pc: next,
+                                flags: CmpInsFlags::default().jump_if_null(),
+                                collation,
+                            });
+                        }
+                        Test::IsNull { column } => {
+                            program.emit_column_or_rowid(table.cursor, column, column_reg);
+                            program.emit_insn(Insn::NotNull {
+                                reg: column_reg,
+                                target_pc: next,
+                            });
+                        }
+                    }
+                }
+                Some(loop_start)
+            }
+        };
+
+        let row = RowImage {
+            table,
+            rowid_reg: program.alloc_register(),
+            first_column_reg: program.alloc_registers(table.column_count()),
+            known,
+        };
+        program.emit_insn(Insn::RowId {
+            cursor_id: table.cursor,
+            dest: row.rowid_reg,
+        });
+        for column in 0..table.column_count() {
+            // The record has NULL for the column that is the rowid.
+            if table.rowid_alias != Some(column) {
+                program.emit_column_or_rowid(table.cursor, column, row.first_column_reg + column);
             }
         }
+        match self.action {
+            Action::Delete => row.lower_delete(program),
+            Action::Update(update) => row.lower_update(program, update),
+        }
+        program.emit_insn(Insn::Goto { target_pc: done });
+
+        program.preassign_label_to_next_insn(next);
+        if let Some(loop_start) = loop_start {
+            program.emit_insn(Insn::Next {
+                cursor_id: table.cursor,
+                pc_if_next: loop_start,
+                fullscan: false,
+                is_index: false,
+            });
+        }
+        program.preassign_label_to_next_insn(loop_end);
+        program.preassign_label_to_next_insn(done);
+    }
+}
+
+/// The row that a [`ChangeFirstRow`] found: its rowid in `rowid_reg`, and
+/// its columns in the registers from `first_column_reg`, in table order. The
+/// register of the column that is the rowid is not set.
+struct RowImage<'t> {
+    table: &'t OpenTable,
+    rowid_reg: usize,
+    first_column_reg: usize,
+    /// The values that the site knows, by column position.
+    known: Vec<(usize, Value)>,
+}
+
+impl RowImage<'_> {
+    fn lower_delete(&self, program: &mut ProgramBuilder) {
+        for open_index in &self.table.indexes {
+            let key_reg = self.lower_key(program, open_index, &[]);
+            lower_index_delete(program, open_index, key_reg);
+        }
+        lower_delete_row(program, self.table);
+    }
+
+    fn lower_update(&self, program: &mut ProgramBuilder, update: Update) {
+        let table = self.table;
+        let column_count = table.column_count();
+        let set: Vec<(usize, Value)> = update
+            .set
+            .into_iter()
+            .map(|set| match set {
+                Set::To { column, value } => (column, value),
+                Set::Add { .. } => panic!("no update of one row adds to a column"),
+            })
+            .collect();
+        for (column, _) in &set {
+            turso_assert!(*column < column_count, "the table has the column");
+            turso_assert!(
+                table.rowid_alias != Some(*column),
+                "an update keeps the rowid"
+            );
+        }
+
+        for open_index in &table.indexes {
+            let is_changed = open_index.index.columns.iter().any(|index_column| {
+                set.iter()
+                    .any(|(column, _)| *column == index_column.pos_in_table)
+            });
+            if !is_changed {
+                continue;
+            }
+            let old_key_reg = self.lower_key(program, open_index, &[]);
+            lower_index_delete(program, open_index, old_key_reg);
+            let new_key_reg = self.lower_key(program, open_index, &set);
+            lower_index_insert(program, open_index, new_key_reg, &update.on_duplicate);
+        }
+
+        let first_column_reg = program.alloc_registers(column_count);
+        for column in 0..column_count {
+            let dest = first_column_reg + column;
+            let new_value = set.iter().find(|(set_column, _)| *set_column == column);
+            if table.rowid_alias == Some(column) {
+                program.emit_insn(Insn::Null {
+                    dest,
+                    dest_end: None,
+                });
+            } else if let Some((_, value)) = new_value {
+                lower_value(program, value.clone(), dest);
+            } else {
+                program.emit_insn(Insn::Copy {
+                    src_reg: self.first_column_reg + column,
+                    dst_reg: dest,
+                    extra_amount: 0,
+                });
+            }
+        }
+        lower_overwrite_row(
+            program,
+            table,
+            first_column_reg,
+            self.rowid_reg,
+            update.overwrite,
+            update.change_counts,
+        );
+    }
+
+    /// Builds the key of the row for the index, in new registers, and gives
+    /// the first. An indexed column gets its value of `set` if it has one,
+    /// then the value that the site knows, then the value that was read.
+    fn lower_key(
+        &self,
+        program: &mut ProgramBuilder,
+        open_index: &OpenIndex,
+        set: &[(usize, Value)],
+    ) -> usize {
+        let key_reg = program.alloc_registers(open_index.key_len());
+        for (offset, index_column) in open_index.index.columns.iter().enumerate() {
+            let column = index_column.pos_in_table;
+            let value = set
+                .iter()
+                .chain(&self.known)
+                .find(|(value_column, _)| *value_column == column)
+                .map(|(_, value)| value.clone());
+            match value {
+                Some(value) => lower_value(program, value, key_reg + offset),
+                None => program.emit_insn(Insn::Copy {
+                    src_reg: self.first_column_reg + column,
+                    dst_reg: key_reg + offset,
+                    extra_amount: 0,
+                }),
+            }
+        }
+        program.emit_insn(Insn::Copy {
+            src_reg: self.rowid_reg,
+            dst_reg: key_reg + open_index.index.columns.len(),
+            extra_amount: 0,
+        });
+        key_reg
     }
 }
 
@@ -721,6 +1062,34 @@ fn lower_value(program: &mut ProgramBuilder, value: Value, dest: usize) {
     value.lower(program, dest);
 }
 
+/// Stores the columns in the registers from `first_column_reg` over the row
+/// with the rowid in `rowid_reg`. The cursor of the table is on that row.
+fn lower_overwrite_row(
+    program: &mut ProgramBuilder,
+    table: &OpenTable,
+    first_column_reg: usize,
+    rowid_reg: usize,
+    overwrite: Overwrite,
+    change_counts: ChangeCounts,
+) {
+    let mut flags = InsertFlags::new().skip_last_rowid();
+    if matches!(change_counts, ChangeCounts::NotCounted) {
+        flags = flags.skip_all_change_counts();
+    }
+    let delete_first = match overwrite {
+        Overwrite::InsertOnly => false,
+        Overwrite::DeleteFirstInMvcc => {
+            flags = flags.require_seek();
+            program.is_mvcc_enabled()
+        }
+    };
+    let record_reg = lower_row_record(program, table, first_column_reg);
+    if delete_first {
+        lower_delete_row(program, table);
+    }
+    lower_insert_record(program, table, rowid_reg, record_reg, flags);
+}
+
 /// Stores the columns in the registers from `first_column_reg` as the row
 /// with the rowid in `rowid_reg`.
 fn lower_write_row(
@@ -730,6 +1099,17 @@ fn lower_write_row(
     rowid_reg: usize,
     flag: InsertFlags,
 ) {
+    let record_reg = lower_row_record(program, table, first_column_reg);
+    lower_insert_record(program, table, rowid_reg, record_reg, flag);
+}
+
+/// Makes the record of the columns in the registers from `first_column_reg`
+/// and gives its register.
+fn lower_row_record(
+    program: &mut ProgramBuilder,
+    table: &OpenTable,
+    first_column_reg: usize,
+) -> usize {
     let record_reg = program.alloc_register();
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(first_column_reg),
@@ -738,6 +1118,16 @@ fn lower_write_row(
         index_name: None,
         affinity_str: None,
     });
+    record_reg
+}
+
+fn lower_insert_record(
+    program: &mut ProgramBuilder,
+    table: &OpenTable,
+    rowid_reg: usize,
+    record_reg: usize,
+    flag: InsertFlags,
+) {
     program.emit_insn(Insn::Insert {
         cursor: table.cursor,
         key_reg: rowid_reg,
