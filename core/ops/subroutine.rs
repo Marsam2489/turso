@@ -42,7 +42,7 @@ impl Sub {
     ///
     /// Count the uses with `rg 'seam_from_stored'`. The count can only go
     /// down.
-    pub fn seam_from_stored(subroutine: Subroutine) -> Self {
+    pub(crate) fn seam_from_stored(subroutine: Subroutine) -> Self {
         Self {
             label: subroutine.label,
             return_reg: subroutine.return_reg,

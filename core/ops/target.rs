@@ -29,7 +29,7 @@ impl Target {
     ///
     /// Count the uses with `rg 'seam_from_label'`. The count can only go
     /// down.
-    pub fn seam_from_label(label: BranchOffset) -> Self {
+    pub(crate) fn seam_from_label(label: BranchOffset) -> Self {
         Self { label }
     }
 
@@ -40,7 +40,7 @@ impl Target {
     ///
     /// Count the uses with `rg 'seam_to_label'`. The count can only go
     /// down.
-    pub fn seam_to_label(self) -> BranchOffset {
+    pub(crate) fn seam_to_label(self) -> BranchOffset {
         self.label
     }
 }

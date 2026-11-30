@@ -37,7 +37,7 @@ impl Val {
     /// into the operations, for example a root page register that crosses
     /// the `Catalog` trait. Count the uses with `rg 'seam_from_register'`.
     /// The count can only go down.
-    pub fn seam_from_register(reg: usize) -> Self {
+    pub(crate) fn seam_from_register(reg: usize) -> Self {
         Self { reg }
     }
 }
@@ -104,7 +104,7 @@ impl OpenCursor {
     /// crosses into the operations, for example the `sqlite_schema` cursor
     /// of `CmdContext`. Count the uses with `rg 'seam_from_cursor_id'`. The
     /// count can only go down.
-    pub fn seam_from_cursor_id(cursor: usize) -> Self {
+    pub(crate) fn seam_from_cursor_id(cursor: usize) -> Self {
         Self { cursor }
     }
 }
@@ -124,7 +124,7 @@ impl Vals {
     ///
     /// Count the uses with `rg 'seam_from_registers'`. The count can only go
     /// down.
-    pub fn seam_from_registers(start: usize, count: usize) -> Self {
+    pub(crate) fn seam_from_registers(start: usize, count: usize) -> Self {
         Self { start, count }
     }
 

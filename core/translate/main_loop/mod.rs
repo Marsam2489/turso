@@ -27,7 +27,9 @@ use crate::{
         eval::JumpUnless,
         row_loop::{BeginLoop, DeclareLoop, EndLoop, Loop, RowLoop, Rows, Steps},
         seek::{KeyRegisters, SeekRows},
-        state::{DeclareFlag, Flag, LeaveWhenSet, SetFlag, SkipAfterFirstRun, SkipWhenSet},
+        state::{
+            DeclareFlag, Flag, LeaveWhenSet, SetFlag, SkipAfterFirstRun, SkipWhenNull, SkipWhenSet,
+        },
         subroutine::{
             BeginSub, Call, DeclareSub, Entry, ForgetCaller, Return, ReturnOrContinue, Sub,
         },

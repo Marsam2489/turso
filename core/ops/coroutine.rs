@@ -29,7 +29,7 @@ impl Co {
     ///
     /// Count the uses with `rg 'seam_from_yield_register'`. The count can
     /// only go down.
-    pub fn seam_from_yield_register(yield_reg: usize) -> Self {
+    pub(crate) fn seam_from_yield_register(yield_reg: usize) -> Self {
         Self { yield_reg }
     }
 }
@@ -129,7 +129,7 @@ impl Producer {
     ///
     /// Count the uses with `rg 'Producer::seam_from_destination'`. The
     /// count can only go down.
-    pub fn seam_from_destination(destination: &QueryDestination) -> Option<Self> {
+    pub(crate) fn seam_from_destination(destination: &QueryDestination) -> Option<Self> {
         match destination {
             QueryDestination::CoroutineYield {
                 yield_reg,

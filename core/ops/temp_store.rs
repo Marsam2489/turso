@@ -88,7 +88,7 @@ impl TempIndex {
     ///
     /// Count the uses with `rg 'seam_from_destination'`. The count can only
     /// go down.
-    pub fn seam_from_destination(destination: &QueryDestination) -> Option<Self> {
+    pub(crate) fn seam_from_destination(destination: &QueryDestination) -> Option<Self> {
         match destination {
             QueryDestination::EphemeralIndex {
                 cursor_id, index, ..

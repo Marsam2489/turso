@@ -149,18 +149,14 @@ fn emit_seek_key_encode(
     reg: usize,
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
-    let skip_label = Scope::new(program).run(NewTarget);
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: skip_label.seam_to_label(),
-    });
-    crate::translate::expr::emit_encode_for_comparison(
-        program,
-        &resolved.chain,
-        resolved.storage_class()?,
-        reg,
-        resolver,
-    )?;
-    Scope::new(program).run(PlaceTarget(skip_label));
-    Ok(())
+    // NULL is left as it is.
+    Scope::new(program).run(SkipWhenNull(Val::seam_from_register(reg)).over(|cx| {
+        crate::translate::expr::emit_encode_for_comparison(
+            cx.seam_program(),
+            &resolved.chain,
+            resolved.storage_class()?,
+            reg,
+            resolver,
+        )
+    }))
 }

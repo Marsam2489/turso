@@ -196,6 +196,27 @@ impl Operation for SkipWhenTrue {
     }
 }
 
+/// Jumps over the part that follows when the value is NULL. The part
+/// changes a value that is not NULL, and leaves NULL as it is.
+///
+/// Sites: the DECODE, ENCODE and COERCE of a value of a custom type
+/// (`expr/custom_types.rs`), and the encode of a seek key
+/// (`main_loop/seek.rs`).
+pub struct SkipWhenNull(pub Val);
+
+impl Operation for SkipWhenNull {
+    type Output = Skip;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Skip {
+        let end = program.allocate_label();
+        program.emit_insn(Insn::IsNull {
+            reg: self.0.reg,
+            target_pc: end,
+        });
+        Skip { end }
+    }
+}
+
 /// A number that the statement counts down while it runs: the rows that a
 /// LIMIT still lets through, or the rows that an OFFSET still skips.
 #[derive(Debug, Clone, Copy)]
@@ -211,7 +232,7 @@ impl Counter {
     ///
     /// Count the uses with `rg 'Counter::seam_from_register'`. The count
     /// can only go down.
-    pub fn seam_from_register(reg: usize) -> Self {
+    pub(crate) fn seam_from_register(reg: usize) -> Self {
         Self { reg }
     }
 

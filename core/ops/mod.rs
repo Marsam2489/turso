@@ -92,7 +92,7 @@ impl<'p> Scope<'p> {
     /// that it calls is not all on operations yet.
     ///
     /// Count the uses with `rg 'seam_program'`. The count can only go down.
-    pub fn seam_program(&mut self) -> &mut ProgramBuilder {
+    pub(crate) fn seam_program(&mut self) -> &mut ProgramBuilder {
         self.program
     }
 

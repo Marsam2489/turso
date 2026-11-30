@@ -32,7 +32,7 @@ impl Counter {
     ///
     /// Count the uses with `rg 'Counter::seam_from_register'`. The count
     /// can only go down.
-    pub fn seam_from_register(reg: usize) -> Self {
+    pub(crate) fn seam_from_register(reg: usize) -> Self {
         Self { reg }
     }
 }

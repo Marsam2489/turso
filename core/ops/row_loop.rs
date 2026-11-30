@@ -76,6 +76,8 @@ enum Advance {
     VirtualStep { cursor: usize },
     /// The start of the loop reads the next row itself.
     StartAgain,
+    /// The sorter steps to its next row.
+    SorterStep { cursor: usize },
 }
 
 /// Gives a new loop that is not started. Its places have no position yet.
@@ -155,6 +157,9 @@ pub enum Rows<'a, 'r, 's> {
     },
     /// The rows of a table or an index whose key is in a range.
     Seek(SeekRows<'a, 'r, 's>),
+    /// The rows of a sorter, in its order. The loop sorts the rows first.
+    /// Sites: the sorted rows of GROUP BY (`group_by.rs`).
+    Sorter { cursor: OpenCursor },
 }
 
 /// Goes to the first row of `rows` and starts the body of the loop here, or
@@ -304,6 +309,16 @@ impl Operation for BeginLoop<'_, '_, '_> {
                     counted_as: Steps::Search,
                 }
             }
+            Rows::Sorter { cursor } => {
+                program.emit_insn(Insn::SorterSort {
+                    cursor_id: cursor.cursor,
+                    pc_if_empty: end.label,
+                });
+                program.preassign_label_to_next_insn(start.label);
+                Advance::SorterStep {
+                    cursor: cursor.cursor,
+                }
+            }
             Rows::Seek(rows) => {
                 let cursor = rows.cursor.cursor;
                 let direction = rows.seek.iter_dir;
@@ -414,6 +429,12 @@ impl Operation for EndLoop {
             Advance::StartAgain => {
                 program.emit_insn(Insn::Goto {
                     target_pc: start.label,
+                });
+            }
+            Advance::SorterStep { cursor } => {
+                program.emit_insn(Insn::SorterNext {
+                    cursor_id: cursor,
+                    pc_if_next: start.label,
                 });
             }
         }

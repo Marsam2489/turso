@@ -2,7 +2,8 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder};
 use crate::ops::{
     env::{After, WithBindings},
-    Opens,
+    row_loop::{Loop, Rows},
+    OpenCursor, Opens,
 };
 use crate::translate::expr_context::ExprContext;
 
@@ -33,7 +34,7 @@ use crate::{
             SetFlag, SkipWhenSet, SkipWhenTrue, WhenKeyChanges,
         },
         subroutine::{Call, DeclareSub, Entry, Return, Sub},
-        Scope, Target, Val, Vals,
+        Jump, NewTarget, PlaceTarget, Scope, Target, Val, Vals,
     },
     schema::PseudoCursorType,
     translate::collate::CollationSeq,
@@ -53,13 +54,7 @@ pub struct GroupByLabels {
     /// Label for the instruction that jumps to the end of the grouping process without emitting a row
     pub label_group_by_end_without_emitting_row: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process
-    pub label_group_by_end: BranchOffset,
-    /// Label for the instruction that jumps to the start of the loop that processed sorted data for GROUP BY.
-    /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_start: BranchOffset,
-    /// Label for the instruction that jumps to the end of the loop that processed sorted data for GROUP BY.
-    /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_end: BranchOffset,
+    pub label_group_by_end: Target,
 }
 
 /// Registers allocated for GROUP BY operations.
@@ -114,11 +109,9 @@ impl EmitGroupBy {
         )?;
 
         let label_group_by_end_without_emitting_row = program.allocate_label();
-        let label_group_by_end = program.allocate_label();
-        let label_sort_loop_start = program.allocate_label();
-        let label_sort_loop_end = program.allocate_label();
 
         let mut cx = Scope::new(program);
+        let label_group_by_end = cx.run(NewTarget);
         let acc_output = cx.run(DeclareSub);
         let data_in_acc = cx.run(DeclareFlag);
         let abort = cx.run(DeclareFlag);
@@ -227,8 +220,6 @@ impl EmitGroupBy {
             labels: GroupByLabels {
                 label_group_by_end_without_emitting_row,
                 label_group_by_end,
-                label_sort_loop_start,
-                label_sort_loop_end,
             },
             registers: GroupByRegisters {
                 acc_output,
@@ -569,54 +560,6 @@ pub fn group_by_create_pseudo_table(
     }))
 }
 
-/// In case sorting is needed for GROUP BY, sorts the rows in the GROUP BY sorter
-/// and opens a pseudo table from which the sorted rows are read.
-pub fn emit_group_by_sort_loop_start(
-    program: &mut ProgramBuilder,
-    row_source: &GroupByRowSource,
-    label_sort_loop_end: BranchOffset,
-) -> Result<()> {
-    let GroupByRowSource::Sorter {
-        sort_cursor,
-        pseudo_cursor,
-        reg_sorter_key,
-        sorter_column_count,
-        ..
-    } = row_source
-    else {
-        crate::bail_parse_error!("sort cursor must be opened for GROUP BY if we got here");
-    };
-    program.emit_insn(Insn::OpenPseudo {
-        cursor_id: *pseudo_cursor,
-        content_reg: *reg_sorter_key,
-        num_fields: *sorter_column_count,
-    });
-
-    // Sort the sorter based on the group by columns
-    program.emit_insn(Insn::SorterSort {
-        cursor_id: *sort_cursor,
-        pc_if_empty: label_sort_loop_end,
-    });
-
-    Ok(())
-}
-
-/// In case sorting is needed for GROUP BY, advances to the next row
-/// in the GROUP BY sorter.
-pub fn emit_group_by_sort_loop_end(
-    program: &mut ProgramBuilder,
-    sort_cursor: usize,
-    label_sort_loop_start: BranchOffset,
-    label_sort_loop_end: BranchOffset,
-) {
-    // Continue to the next row in the sorter
-    program.emit_insn(Insn::SorterNext {
-        cursor_id: sort_cursor,
-        pc_if_next: label_sort_loop_start,
-    });
-    program.preassign_label_to_next_insn(label_sort_loop_end);
-}
-
 /// Enum representing the source for the rows processed during a GROUP BY.
 /// In case sorting is needed (which is most of the time), the variant
 /// [GroupByRowSource::Sorter] encodes the necessary information about that
@@ -670,7 +613,6 @@ pub fn group_by_process_single_group(
         .meta_group_by
         .as_ref()
         .expect("group by metadata not found");
-    program.preassign_label_to_next_insn(labels.label_sort_loop_start);
     let groups_start_reg = match &row_source {
         GroupByRowSource::Sorter {
             sort_cursor,
@@ -732,7 +674,7 @@ pub fn group_by_process_single_group(
             cx.comment("check abort flag");
             cx.run(LeaveWhenSet {
                 flag: registers.abort,
-                to: Target::seam_from_label(labels.label_group_by_end),
+                to: labels.label_group_by_end,
             });
             cx.comment("goto clear accumulator subroutine");
             cx.run(Call(registers.acc_clear));
@@ -909,32 +851,31 @@ pub fn group_by_agg_phase(
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
-    let GroupByMetadata {
-        labels, row_source, ..
-    } = t_ctx.meta_group_by.as_mut().unwrap();
     let group_by = plan.group_by.as_ref().unwrap();
-
-    let label_sort_loop_start = labels.label_sort_loop_start;
-    let label_sort_loop_end = labels.label_sort_loop_end;
-
-    if matches!(row_source, GroupByRowSource::Sorter { .. }) {
-        emit_group_by_sort_loop_start(program, row_source, label_sort_loop_end)?;
-    }
-
-    group_by_process_single_group(program, group_by, plan, t_ctx)?;
-
-    let row_source = &t_ctx.meta_group_by.as_ref().unwrap().row_source;
-
-    // Continue to the next row in the sorter
-    if let GroupByRowSource::Sorter { sort_cursor, .. } = row_source {
-        emit_group_by_sort_loop_end(
-            program,
-            *sort_cursor,
-            label_sort_loop_start,
-            label_sort_loop_end,
-        );
-    }
-    Ok(())
+    let GroupByRowSource::Sorter {
+        sort_cursor,
+        pseudo_cursor,
+        reg_sorter_key,
+        sorter_column_count,
+        ..
+    } = t_ctx.meta_group_by.as_ref().unwrap().row_source
+    else {
+        // The rows come in GROUP BY order from the main loop: this is the
+        // body of that loop.
+        return group_by_process_single_group(program, group_by, plan, t_ctx);
+    };
+    // The sorted rows are read through a pseudo table.
+    program.emit_insn(Insn::OpenPseudo {
+        cursor_id: pseudo_cursor,
+        content_reg: reg_sorter_key,
+        num_fields: sorter_column_count,
+    });
+    let rows = Rows::Sorter {
+        cursor: OpenCursor::seam_from_cursor_id(sort_cursor),
+    };
+    Scope::new(program).run(Loop::new(rows, |cx, _| {
+        group_by_process_single_group(cx.seam_program(), group_by, plan, t_ctx)
+    }))
 }
 
 pub fn group_by_emit_row_phase<'a>(
@@ -955,9 +896,7 @@ pub fn group_by_emit_row_phase<'a>(
     Scope::new(program).run(Call(registers.acc_output));
 
     program.add_comment(program.offset(), "group by finished");
-    program.emit_insn(Insn::Goto {
-        target_pc: labels.label_group_by_end,
-    });
+    Scope::new(program).run(Jump(labels.label_group_by_end));
     // No jump reaches the next two instructions.
     Scope::new(program).run(SetFlag {
         flag: registers.abort,
@@ -1058,7 +997,7 @@ pub fn group_by_emit_row_phase<'a>(
                     program,
                     &t_ctx.resolver,
                     plan,
-                    Some(labels.label_group_by_end),
+                    Some(labels.label_group_by_end.seam_to_label()),
                     Some(labels.label_group_by_end_without_emitting_row),
                     t_ctx.reg_nonagg_emit_once_flag,
                     t_ctx.reg_offset,
@@ -1110,6 +1049,6 @@ pub fn group_by_emit_row_phase<'a>(
         });
     }));
 
-    program.preassign_label_to_next_insn(labels.label_group_by_end);
+    Scope::new(program).run(PlaceTarget(labels.label_group_by_end));
     Ok(())
 }

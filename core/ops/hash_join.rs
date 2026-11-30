@@ -33,7 +33,7 @@ impl BuildSide {
     ///
     /// Count the uses with `rg 'seam_from_hash_ctx'`. The count can only go
     /// down.
-    pub fn seam_from_hash_ctx(
+    pub(crate) fn seam_from_hash_ctx(
         hash_table_reg: usize,
         match_reg: usize,
         payload_start_reg: Option<usize>,
