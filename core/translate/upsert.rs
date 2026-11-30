@@ -13,11 +13,11 @@ use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::row_write::{
-    Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow, ConstraintHalt,
-    ConvertKey, DeleteIndexEntry, Failed, FireTriggers, FoundRowid, InIndex, IndexKey, IndexRecord,
-    InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow, OnError, OnIgnore, ProbeRowid,
-    ProbeUniqueIndex, RecordPlace, RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport,
-    SeekForm, SeekRow, SkipUnlessMember, WriteRow,
+    AddIndexEntry, Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow,
+    ConstraintHalt, ConvertKey, Failed, FireTriggers, FoundRowid, InIndex, IndexKey, IndexRecord,
+    Key, KeyOf, Membership, NewEntry, NotNullReport, OldRow, OnError, OnIgnore, ProbeRowid,
+    ProbeUniqueIndex, RecordPlace, RemoveIndexEntry, RowImage, RowRecord, RowSource,
+    RowidAliasValue, RowidReport, SeekForm, SeekRow, SkipUnlessMember, WriteRow,
 };
 use crate::ops::{
     env::{After, WithBindings},
@@ -1388,34 +1388,27 @@ pub fn emit_upsert(
             let mut cx = Scope::new(program);
 
             // Skip delete if BEFORE predicate false/NULL
-            cx.run(
-                SkipUnlessMember(pending.before_member).over(|cx| -> crate::Result<()> {
-                    // DELETE old key
-                    let old_key = cx.run(IndexKey {
-                        index: &pending.idx_meta,
-                        of: KeyOf::Image {
-                            row: &before_row,
-                            table: ctx.table,
-                            rowid_alias: RowidAliasValue::InColumn,
-                        },
-                        resolver,
-                    })?;
-                    cx.run(DeleteIndexEntry {
-                        cursor,
-                        key: old_key,
-                    });
-                    Ok(())
-                }),
-            )?;
+            cx.run(RemoveIndexEntry {
+                cursor,
+                index: &pending.idx_meta,
+                of: KeyOf::Image {
+                    row: &before_row,
+                    table: ctx.table,
+                    rowid_alias: RowidAliasValue::InColumn,
+                },
+                only_if: pending.before_member,
+                resolver,
+            })?;
 
             // Skip insert if NEW predicate false/NULL
-            cx.run(SkipUnlessMember(pending.new_member).over(|cx| {
-                cx.run(InsertIndexEntry {
-                    cursor,
+            cx.run(AddIndexEntry {
+                cursor,
+                entry: NewEntry::Built {
                     key: pending.key,
                     record: pending.record,
-                });
-            }));
+                },
+                only_if: pending.new_member,
+            })?;
         }
     }
 

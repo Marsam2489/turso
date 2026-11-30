@@ -6,13 +6,13 @@ use crate::ast::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::env::{After, WithBindings};
 use crate::ops::row_write::{
-    Affinities, BeforeWrite, CdcAfterImage, CdcChange, CdcRow, ChildrenWithKey, ConstraintHalt,
-    ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EntryRowid, Failed, FireActions,
-    FireTriggers, FkStep, ForeignKeyReport, ForeignKeysOnDelete, FoundRowid, InIndex, IndexKey,
-    IndexLookupForm, IndexRecord, InsertIndexEntry, Key, KeyOf, NotNullReport, NullKey, OldRow,
-    OnError, OnIgnore, ParentLookup, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace,
-    RowImage, RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow, SameRowCollation,
-    SeekForm, SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
+    AddIndexEntry, Affinities, BeforeWrite, CdcAfterImage, CdcChange, CdcRow, ChildrenWithKey,
+    ConstraintHalt, ContinueAfterConflict, ConvertKey, DeleteCounts, DeleteRow, EntryRowid, Failed,
+    FireActions, FireTriggers, FkStep, ForeignKeyReport, ForeignKeysOnDelete, FoundRowid, InIndex,
+    IndexKey, IndexLookupForm, Key, KeyOf, NewEntry, NotNullReport, NullKey, OldRow, OnError,
+    OnIgnore, ParentLookup, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace, RowImage,
+    RowRecord, RowSource, RowidAliasValue, RowidReport, SameRow, SameRowCollation, SeekForm,
+    SeekRow, SkipChild, SkipUnlessMember, Via, WriteRow,
 };
 use crate::ops::{Jump, OpenCursor, Opens, Scope, Store, Target, Val, Vals, Value};
 use crate::schema::ColumnLayout;
@@ -1494,9 +1494,10 @@ fn emit_commit_phase(
             },
             resolver,
         })?;
-        cx.run(SkipUnlessMember(member).over(|cx| -> Result<()> {
-            // Build [key cols..., rowid] from insertion registers
-            let key = cx.run(IndexKey {
+        // Build [key cols..., rowid] from insertion registers
+        cx.run(AddIndexEntry {
+            cursor: OpenCursor::seam_from_cursor_id(idx_cursor_id),
+            entry: NewEntry::Build {
                 index,
                 of: KeyOf::Image {
                     row: &new_row,
@@ -1504,19 +1505,9 @@ fn emit_commit_phase(
                     rowid_alias: RowidAliasValue::InRowid,
                 },
                 resolver,
-            })?;
-            let record = cx.run(IndexRecord {
-                key,
-                index,
-                place: RecordPlace::New,
-            });
-            cx.run(InsertIndexEntry {
-                cursor: OpenCursor::seam_from_cursor_id(idx_cursor_id),
-                key,
-                record,
-            });
-            Ok(())
-        }))?;
+            },
+            only_if: member,
+        })?;
     }
     Ok(())
 }

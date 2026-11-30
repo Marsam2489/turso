@@ -310,7 +310,7 @@ impl RowImage {
     ///
     /// Count the uses with `rg 'RowImage::seam_from_registers'`. The count
     /// can only go down.
-    pub fn seam_from_registers(columns: Vec<usize>, rowid: usize) -> Self {
+    pub(crate) fn seam_from_registers(columns: Vec<usize>, rowid: usize) -> Self {
         Self { columns, rowid }
     }
 
@@ -730,6 +730,112 @@ impl Operation for DeleteIndexEntry {
             cursor_id: self.cursor.cursor,
             raise_error_if_no_matching_entry: true,
         });
+    }
+}
+
+/// The entry that [`AddIndexEntry`] writes.
+pub enum NewEntry<'a> {
+    /// An entry that the statement built before, in the phase that checks
+    /// the constraints. Sites: UPDATE and the DO UPDATE of an UPSERT, which
+    /// build the key and the record of each index first, probe the unique
+    /// indexes, delete the old entries, and only then insert.
+    Built { key: Key, record: Val },
+    /// An entry that the operation builds in the guard of the index, from a
+    /// row: the key, then the record in a new register. Sites: INSERT, whose
+    /// probes ran before on keys of their own.
+    Build {
+        index: &'a Index,
+        of: KeyOf<'a>,
+        resolver: &'a Resolver<'a>,
+    },
+}
+
+/// Writes the entry of the new row into the index of `cursor`, when the row
+/// is a member of the index (`only_if`; a partial index holds only the rows
+/// that its WHERE accepts). The write counts as a change.
+///
+/// This is the index write of the three statements that write rows. Sites:
+/// INSERT, and the last of the three index phases of UPDATE and of the DO
+/// UPDATE of an UPSERT (`insert.rs`, `emitter/update.rs`, `upsert.rs`). The
+/// statements differ in when the entry is built: see [`NewEntry`].
+pub struct AddIndexEntry<'a> {
+    pub cursor: OpenCursor,
+    pub entry: NewEntry<'a>,
+    pub only_if: Membership,
+}
+
+impl Operation for AddIndexEntry<'_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let guard = SkipUnlessMember(self.only_if).lower(program);
+        let (key, record) = match self.entry {
+            NewEntry::Built { key, record } => (key, record),
+            NewEntry::Build {
+                index,
+                of,
+                resolver,
+            } => {
+                let key = IndexKey {
+                    index,
+                    of,
+                    resolver,
+                }
+                .lower(program)?;
+                let record = IndexRecord {
+                    key,
+                    index,
+                    place: RecordPlace::New,
+                }
+                .lower(program);
+                (key, record)
+            }
+        };
+        InsertIndexEntry {
+            cursor: self.cursor,
+            key,
+            record,
+        }
+        .lower(program);
+        guard.close(program);
+        Ok(())
+    }
+}
+
+/// Deletes the entry of the old row from the index of `cursor`, when the
+/// old row is a member of the index (`only_if`). The operation builds the
+/// key of the old row in the guard. The program fails when the index has
+/// no such entry.
+///
+/// Sites: the second of the three index phases of UPDATE and of the DO
+/// UPDATE of an UPSERT. UPDATE reads the old row from the table cursor,
+/// the UPSERT from the registers of its row image.
+pub struct RemoveIndexEntry<'a> {
+    pub cursor: OpenCursor,
+    pub index: &'a Index,
+    pub of: KeyOf<'a>,
+    pub only_if: Membership,
+    pub resolver: &'a Resolver<'a>,
+}
+
+impl Operation for RemoveIndexEntry<'_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let guard = SkipUnlessMember(self.only_if).lower(program);
+        let key = IndexKey {
+            index: self.index,
+            of: self.of,
+            resolver: self.resolver,
+        }
+        .lower(program)?;
+        DeleteIndexEntry {
+            cursor: self.cursor,
+            key,
+        }
+        .lower(program);
+        guard.close(program);
+        Ok(())
     }
 }
 

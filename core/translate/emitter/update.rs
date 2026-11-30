@@ -6,13 +6,13 @@ use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::env::{After, WithBindings};
 use crate::ops::row_write::{
-    Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow, ConstraintHalt,
-    ConvertKey, CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, Failed,
+    AddIndexEntry, Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow,
+    ConstraintHalt, ConvertKey, CursorRow, DeleteCounts, DeleteRow, EntryRowid, Failed,
     FireActions, FireTriggers, ForeignKeysOnDelete, FoundRowid, InIndex, IndexKey, IndexRecord,
-    InsertIndexEntry, Key, KeyOf, Membership, NotNullReport, OldRow, OnError, OnIgnore,
-    PlainRecord, PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace, RowImage, RowRecord,
-    RowSource, RowidAliasValue, RowidOf, RowidOfCursor, RowidReport, SeekForm, SeekRow,
-    SkipUnlessMember, SkipUnlessRow, WriteRow,
+    Key, KeyOf, Membership, NewEntry, NotNullReport, OldRow, OnError, OnIgnore, PlainRecord,
+    PrepareActions, ProbeRowid, ProbeUniqueIndex, RecordPlace, RemoveIndexEntry, RowImage,
+    RowRecord, RowSource, RowidAliasValue, RowidOf, RowidOfCursor, RowidReport, SeekForm, SeekRow,
+    SkipUnlessRow, WriteRow,
 };
 use crate::ops::{DeclareVal, Jump, NewVal, OpenCursor, Opens, Scope, Target, Val, Vals, Value};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
@@ -2242,36 +2242,32 @@ fn emit_update_insns<'a>(
     // ---- Phase 2: Delete old index entries ----
     // All constraint checks passed. Now safe to mutate indexes.
     for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
-        Scope::new(program).run(SkipUnlessMember(ctx.old_member).over(|cx| -> Result<()> {
-            let old_key = cx.run(IndexKey {
-                index,
-                of: KeyOf::Cursor {
-                    row: CursorRow {
-                        cursor: table_cursor,
-                        table_id: internal_id,
-                        tables: table_references,
-                    },
-                    rowid: RowidOf::Cursor,
+        Scope::new(program).run(RemoveIndexEntry {
+            cursor: ctx.cursor,
+            index,
+            of: KeyOf::Cursor {
+                row: CursorRow {
+                    cursor: table_cursor,
+                    table_id: internal_id,
+                    tables: table_references,
                 },
-                resolver: &t_ctx.resolver,
-            })?;
-            cx.run(DeleteIndexEntry {
-                cursor: ctx.cursor,
-                key: old_key,
-            });
-            Ok(())
-        }))?;
+                rowid: RowidOf::Cursor,
+            },
+            only_if: ctx.old_member,
+            resolver: &t_ctx.resolver,
+        })?;
     }
 
     // ---- Phase 3: Insert new index entries ----
     for ctx in idx_phase_ctxs.iter() {
-        Scope::new(program).run(SkipUnlessMember(ctx.new_member).over(|cx| {
-            cx.run(InsertIndexEntry {
-                cursor: ctx.cursor,
+        Scope::new(program).run(AddIndexEntry {
+            cursor: ctx.cursor,
+            entry: NewEntry::Built {
                 key: ctx.key,
                 record: ctx.record,
-            });
-        }));
+            },
+            only_if: ctx.new_member,
+        })?;
     }
 
     match &target_table.table {
