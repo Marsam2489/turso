@@ -22,7 +22,9 @@ use crate::ops::row_write::{
 };
 use crate::ops::state::LeaveWhenNull;
 use crate::ops::temp_store::{CloseTempTable, CopyRowIn, OpenTempTable, TempTable};
-use crate::ops::{Block, Jump, OpenCursor, Opens, Scope, Store, Target, Val, Vals, Value};
+use crate::ops::{
+    Block, Jump, NewTarget, OpenCursor, Opens, PlaceTarget, Scope, Store, Target, Val, Vals, Value,
+};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
@@ -158,8 +160,8 @@ pub struct InsertEmitCtx<'a> {
     /// The cursor id of the table being inserted into
     pub cursor_id: usize,
 
-    /// Label to jump to on HALT
-    pub halt_label: BranchOffset,
+    /// The place that ends the statement
+    pub halt: Target,
     /// Labels for loop control flow
     pub loop_labels: InsertLoopLabels,
 
@@ -216,7 +218,7 @@ impl<'a> InsertEmitCtx<'a> {
             statement_on_conflict: on_conflict,
             conflict_rowid_reg: program.alloc_register(),
             cursor_id: 0, // set later in emit_source_emission
-            halt_label: program.allocate_label(),
+            halt: Scope::new(program).run(NewTarget),
             loop_labels,
             cdc_table,
             num_values,
@@ -245,7 +247,7 @@ impl<'a> InsertEmitCtx<'a> {
 
     /// The place that ends the statement, as a handle.
     pub fn halt(&self) -> Target {
-        Target::seam_from_label(self.halt_label)
+        self.halt
     }
 
     /// The cursor of the CDC table, as a handle, when the connection
@@ -1349,7 +1351,7 @@ fn emit_epilogue(
         program.emit_insn(Insn::FkCheck { deferred: false });
         emit_returning_scan_back(program, buf);
     }
-    program.preassign_label_to_next_insn(ctx.halt_label);
+    Scope::new(program).run(PlaceTarget(ctx.halt));
     Ok(())
 }
 
@@ -1588,7 +1590,7 @@ fn emit_rowid_generation(
 fn resolve_upserts(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    upsert_actions: &mut [(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    upsert_actions: &mut [(ResolvedUpsertTarget, Target, Box<Upsert>)],
     constraints: &ConstraintsToCheck,
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
@@ -1600,7 +1602,7 @@ fn resolve_upserts(
     table_alias: Option<&str>,
     row_checks: &crate::translate::row_security::UpsertRowChecks,
 ) -> Result<()> {
-    for (position, (_, label, upsert)) in upsert_actions.iter_mut().enumerate() {
+    for (position, (_, handler, upsert)) in upsert_actions.iter_mut().enumerate() {
         // Like SQLite, only compile an action that some constraint check can
         // jump to, so its SET clause and UPDATE triggers are never resolved
         // when the INSERT cannot conflict. A non-unique index never conflicts.
@@ -1615,7 +1617,7 @@ fn resolve_upserts(
         if !reachable {
             continue;
         }
-        program.preassign_label_to_next_insn(*label);
+        Scope::new(program).run(PlaceTarget(*handler));
 
         if let UpsertDo::Set {
             ref mut sets,
@@ -1645,9 +1647,7 @@ fn resolve_upserts(
             )?;
         } else {
             // UpsertDo::Nothing case
-            program.emit_insn(Insn::Goto {
-                target_pc: ctx.loop_labels.row_done,
-            });
+            Scope::new(program).run(Jump(ctx.row_done()));
         }
     }
     Ok(())
@@ -1899,7 +1899,7 @@ fn emit_notnulls(
 /// that conflict, or DO UPDATE reads the row that conflicts.
 fn check_upsert_privileges(
     table_references: &TableReferences,
-    upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    upsert_actions: &[(ResolvedUpsertTarget, Target, Box<Upsert>)],
     reads_columns: bool,
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
@@ -1936,7 +1936,7 @@ fn check_upsert_privileges(
 struct BoundInsertResult {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    upsert_actions: Vec<(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)>,
+    upsert_actions: Vec<(ResolvedUpsertTarget, Target, Box<Upsert>)>,
     inserting_multiple_rows: bool,
 }
 
@@ -2082,7 +2082,7 @@ fn bind_insert(
 ) -> Result<BoundInsertResult> {
     let mut values: Vec<Box<Expr>> = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
-    let mut upsert_actions: Vec<(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)> = Vec::new();
+    let mut upsert_actions: Vec<(ResolvedUpsertTarget, Target, Box<Upsert>)> = Vec::new();
     let mut inserting_multiple_rows = false;
     match body {
         InsertBody::DefaultValues => {
@@ -2206,7 +2206,7 @@ fn bind_insert(
             resolver.with_schema(namespace.database_id, |s| {
                 resolve_upsert_target(s, namespace.id, table, &upsert_opt)
             })?,
-            program.allocate_label(),
+            Scope::new(program).run(NewTarget),
             upsert_opt,
         ));
         upsert = next;
@@ -3518,7 +3518,7 @@ fn plan_insert_returning(
     table_name: &str,
     namespace: NamespaceRef,
     returning: &mut [ResultColumn],
-    upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    upsert_actions: &[(ResolvedUpsertTarget, Target, Box<Upsert>)],
     with: Option<With>,
     connection: &Arc<Connection>,
 ) -> Result<(
@@ -3731,7 +3731,7 @@ struct ConstraintsToCheck {
 /// Context for preflight constraint checks
 struct PreflightCtx<'a, 'b> {
     /// UPSERT action handlers (target, label, upsert clause)
-    upsert_actions: &'a [(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    upsert_actions: &'a [(ResolvedUpsertTarget, Target, Box<Upsert>)],
     /// Whether ON CONFLICT REPLACE is active globally (without UPSERT).
     /// This is true when the statement has INSERT OR REPLACE (applies to all constraints).
     on_replace: bool,
@@ -3751,14 +3751,14 @@ impl PreflightCtx<'_, '_> {
     /// The place of the UPSERT handler at `position`, as a handle for
     /// operations.
     fn upsert_handler(&self, position: usize) -> Target {
-        Target::seam_from_label(self.upsert_actions[position].1)
+        self.upsert_actions[position].1
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_constraints_to_check(
     table_name: &str,
-    upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    upsert_actions: &[(ResolvedUpsertTarget, Target, Box<Upsert>)],
     has_rowid: bool,
     has_user_provided_rowid: bool,
     resolver: &Resolver,

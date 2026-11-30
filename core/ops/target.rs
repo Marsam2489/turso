@@ -23,9 +23,8 @@ const _: () = assert!(std::mem::size_of::<Target>() == std::mem::size_of::<Branc
 impl Target {
     /// A seam of the migration: the handle of a label that hand-written code
     /// allocated and places. Sites: the labels "this row is done" and "skip
-    /// this row" of the statements that write rows, the labels of the UPSERT
-    /// handlers, and the end labels that the code that emits a result row
-    /// also jumps to.
+    /// this row" of the statements that write rows, and the end labels that
+    /// the code that emits a result row also jumps to.
     ///
     /// Count the uses with `rg 'seam_from_label'`. The count can only go
     /// down.
