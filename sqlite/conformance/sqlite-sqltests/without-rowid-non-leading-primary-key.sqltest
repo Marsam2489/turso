@@ -65,3 +65,20 @@ expect {
     text|1|integer|2|3|integer|3
     1
 }
+
+# A custom type ENCODE runs on the register of its own column.
+@skip-if sqlite "SQLite doesn't support custom types"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@requires custom_types "uses custom types"
+test without-rowid-non-leading-primary-key-custom-type {
+    CREATE TYPE pfx BASE text ENCODE 'p' || value DECODE substr(value, 2);
+    CREATE TABLE t(v pfx, k INTEGER PRIMARY KEY, w INTEGER) STRICT, WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 2, 20), ('b', 1, 10);
+    SELECT v, k, w FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 2;
+}
+expect {
+    b|1|10
+    a|2|20
+    a
+}
