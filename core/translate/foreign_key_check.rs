@@ -1,11 +1,15 @@
 use crate::alloc::{vec, Arc, TursoIteratorExt, Vec};
 use crate::namespace::NamespaceId;
-use crate::ops::{EmitRow, Scope, Val, Value};
+use crate::ops::{
+    row_loop::{Loop, Rows, Steps},
+    Block, EmitRow, OpenCursor, Scope, Val, Value,
+};
 use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
     copy_context_columns_with_affinity, open_read_index, open_read_table,
 };
+use crate::translate::plan::IterationDirection;
 use crate::vdbe::{builder::ProgramBuilder, insn::Insn};
 use crate::{LimboError, Result};
 
@@ -124,103 +128,101 @@ fn emit_check_of_child(
     let result_row = Scope::new(program).declare_row(4);
     let rowid_reg = program.alloc_register();
     let child_rowid = Val::seam_from_register(rowid_reg);
-    let loop_end = program.allocate_label();
-    let loop_start = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: child_cursor_id,
-        pc_if_empty: loop_end,
-    });
-    program.preassign_label_to_next_insn(loop_start);
+    let rows = Rows::Scan {
+        cursor: OpenCursor::seam_from_cursor_id(child_cursor_id),
+        direction: IterationDirection::Forwards,
+        counted_as: Steps::Search,
+    };
+    Scope::new(program).run(Loop::new(rows, |cx, _| -> Result<()> {
+        let program = cx.seam_program();
+        program.emit_insn(Insn::RowId {
+            cursor_id: child_cursor_id,
+            dest: rowid_reg,
+        });
+        let key_columns = child
+            .items
+            .iter()
+            .flat_map(|item| item.child_pos.iter().copied());
+        let columns = emit_columns_and_dependencies(
+            program,
+            &child.table,
+            child_cursor_id,
+            rowid_reg,
+            key_columns,
+            resolver,
+        )?;
 
-    program.emit_insn(Insn::RowId {
-        cursor_id: child_cursor_id,
-        dest: rowid_reg,
-    });
-    let key_columns = child
-        .items
-        .iter()
-        .flat_map(|item| item.child_pos.iter().copied());
-    let columns = emit_columns_and_dependencies(
-        program,
-        &child.table,
-        child_cursor_id,
-        rowid_reg,
-        key_columns,
-        resolver,
-    )?;
+        for (item, parent) in child.items.iter().zip(&parents) {
+            // A key with a NULL, or with a parent row, jumps to the end of this
+            // block: no violation.
+            Scope::new(program).run(Block::new(|cx, next_fk| {
+                let program = cx.seam_program();
+                for &pos in item.child_pos.iter() {
+                    program.emit_insn(Insn::IsNull {
+                        reg: columns.to_column_reg(pos),
+                        target_pc: next_fk.seam_to_label(),
+                    });
+                }
 
-    for (item, parent) in child.items.iter().zip(&parents) {
-        let next_fk = program.allocate_label();
-        for &pos in item.child_pos.iter() {
-            program.emit_insn(Insn::IsNull {
-                reg: columns.to_column_reg(pos),
-                target_pc: next_fk,
-            });
+                match parent {
+                    OpenParent::Missing => {}
+                    OpenParent::Rowid { cursor_id } => {
+                        let violation = program.allocate_label();
+                        let key_reg = program.alloc_register();
+                        program.emit_insn(Insn::Copy {
+                            src_reg: columns.to_column_reg(item.child_pos[0]),
+                            dst_reg: key_reg,
+                            extra_amount: 0,
+                        });
+                        program.emit_insn(Insn::MustBeInt {
+                            reg: key_reg,
+                            target_pc: Some(violation),
+                        });
+                        program.emit_insn(Insn::NotExists {
+                            cursor: *cursor_id,
+                            rowid_reg: key_reg,
+                            target_pc: violation,
+                        });
+                        program.emit_insn(Insn::Goto {
+                            target_pc: next_fk.seam_to_label(),
+                        });
+                        program.preassign_label_to_next_insn(violation);
+                    }
+                    OpenParent::Index {
+                        cursor_id,
+                        parent_tbl,
+                        index,
+                    } => {
+                        let key_len = item.child_pos.len();
+                        let key_start = copy_context_columns_with_affinity(
+                            program,
+                            &columns,
+                            &item.child_pos,
+                            index,
+                            parent_tbl,
+                        );
+                        program.emit_insn(Insn::Found {
+                            cursor_id: *cursor_id,
+                            target_pc: next_fk.seam_to_label(),
+                            record_reg: key_start,
+                            num_regs: key_len,
+                        });
+                    }
+                }
+
+                Scope::new(program).run(EmitRow::into(
+                    result_row,
+                    [
+                        Value::Text(child.table.name.clone()),
+                        Value::Of(child_rowid),
+                        Value::Text(item.parent_table.clone()),
+                        Value::Int(item.fkid as i64),
+                    ],
+                ));
+            }));
         }
-
-        match parent {
-            OpenParent::Missing => {}
-            OpenParent::Rowid { cursor_id } => {
-                let violation = program.allocate_label();
-                let key_reg = program.alloc_register();
-                program.emit_insn(Insn::Copy {
-                    src_reg: columns.to_column_reg(item.child_pos[0]),
-                    dst_reg: key_reg,
-                    extra_amount: 0,
-                });
-                program.emit_insn(Insn::MustBeInt {
-                    reg: key_reg,
-                    target_pc: Some(violation),
-                });
-                program.emit_insn(Insn::NotExists {
-                    cursor: *cursor_id,
-                    rowid_reg: key_reg,
-                    target_pc: violation,
-                });
-                program.emit_insn(Insn::Goto { target_pc: next_fk });
-                program.preassign_label_to_next_insn(violation);
-            }
-            OpenParent::Index {
-                cursor_id,
-                parent_tbl,
-                index,
-            } => {
-                let key_len = item.child_pos.len();
-                let key_start = copy_context_columns_with_affinity(
-                    program,
-                    &columns,
-                    &item.child_pos,
-                    index,
-                    parent_tbl,
-                );
-                program.emit_insn(Insn::Found {
-                    cursor_id: *cursor_id,
-                    target_pc: next_fk,
-                    record_reg: key_start,
-                    num_regs: key_len,
-                });
-            }
-        }
-
-        Scope::new(program).run(EmitRow::into(
-            result_row,
-            [
-                Value::Text(child.table.name.clone()),
-                Value::Of(child_rowid),
-                Value::Text(item.parent_table.clone()),
-                Value::Int(item.fkid as i64),
-            ],
-        ));
-        program.preassign_label_to_next_insn(next_fk);
-    }
-
-    program.emit_insn(Insn::Next {
-        cursor_id: child_cursor_id,
-        pc_if_next: loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(loop_end);
+        Ok(())
+    }))?;
 
     program.emit_insn(Insn::Close {
         cursor_id: child_cursor_id,

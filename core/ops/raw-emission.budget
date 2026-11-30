@@ -21,7 +21,7 @@
 133 core/translate/expr/translator.rs
 1 core/translate/expr/utils.rs
 96 core/translate/fkeys.rs
-21 core/translate/foreign_key_check.rs
+13 core/translate/foreign_key_check.rs
 16 core/translate/group_by.rs
 2 core/translate/index.rs
 188 core/translate/insert.rs
