@@ -1,5 +1,10 @@
 use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
+use crate::ops::{
+    hash_join::{BeginUnmatchedBuildRows, BuildSide, EndUnmatchedBuildRows},
+    state::Place,
+    OpenCursor, Scope,
+};
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
 use crate::translate::expr::{comparison_affinity, emit_table_column, maybe_apply_affinity};
@@ -1119,31 +1124,18 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
     let payload_dest_reg = hash_ctx.payload_start_reg;
     let num_payload = hash_ctx.payload_columns.len();
     let build_table_cursor_id = hash_ctx.build_table_cursor_id;
-    let done_unmatched = program.allocate_label();
-
-    program.emit_insn(Insn::NullRow {
-        cursor_id: probe_cursor_id,
-    });
-
-    program.emit_insn(Insn::HashScanUnmatched {
-        hash_table_id: hash_table_reg,
-        dest_reg: match_reg,
-        target_pc: done_unmatched,
-        payload_dest_reg,
-        num_payload,
-    });
-
-    let unmatched_loop = program.allocate_label();
+    // The code that tests the conditions of a row jumps to this label.
     let label_next_unmatched = program.allocate_label();
-    program.preassign_label_to_next_insn(unmatched_loop);
-
-    if let Some(cursor_id) = build_table_cursor_id {
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id,
-            src_reg: match_reg,
-            target_pc: done_unmatched,
-        });
-    }
+    let unmatched_rows = Scope::new(program).run(BeginUnmatchedBuildRows {
+        build: BuildSide::seam_from_hash_ctx(
+            hash_table_reg,
+            match_reg,
+            payload_dest_reg,
+            num_payload,
+            build_table_cursor_id,
+        ),
+        probe: OpenCursor::seam_from_cursor_id(probe_cursor_id),
+    });
 
     emit_unmatched_row_conditions_and_loop(
         program,
@@ -1159,18 +1151,10 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
         payload_regs(payload_dest_reg, num_payload),
     )?;
 
-    program.preassign_label_to_next_insn(label_next_unmatched);
-    program.emit_insn(Insn::HashNextUnmatched {
-        hash_table_id: hash_table_reg,
-        dest_reg: match_reg,
-        target_pc: done_unmatched,
-        payload_dest_reg,
-        num_payload,
+    Scope::new(program).run(EndUnmatchedBuildRows {
+        rows: unmatched_rows,
+        next_row: Place::seam_from_label(label_next_unmatched),
     });
-    program.emit_insn(Insn::Goto {
-        target_pc: unmatched_loop,
-    });
-    program.preassign_label_to_next_insn(done_unmatched);
     Ok(())
 }
 
@@ -1376,32 +1360,19 @@ impl GraceHashLoop {
         // Scan unmatched build rows before eviction removes their match bits.
         if hash_join_op.join_type.keeps_unmatched_build_rows() {
             if let Some(plan) = select_plan {
-                let done_grace_unmatched = program.allocate_label();
-                let grace_unmatched_loop = program.allocate_label();
+                // The code that tests the conditions of a row jumps to
+                // this label.
                 let grace_next_unmatched = program.allocate_label();
-
-                // Set probe cursor to NULL row (unmatched build rows have no probe match)
-                program.emit_insn(Insn::NullRow {
-                    cursor_id: probe_cursor_id,
+                let unmatched_rows = Scope::new(program).run(BeginUnmatchedBuildRows {
+                    build: BuildSide::seam_from_hash_ctx(
+                        hash_table_reg,
+                        match_reg,
+                        payload_dest_reg,
+                        num_payload,
+                        hash_ctx.build_table_cursor_id,
+                    ),
+                    probe: OpenCursor::seam_from_cursor_id(probe_cursor_id),
                 });
-
-                program.emit_insn(Insn::HashScanUnmatched {
-                    hash_table_id: hash_table_reg,
-                    dest_reg: match_reg,
-                    target_pc: done_grace_unmatched,
-                    payload_dest_reg,
-                    num_payload,
-                });
-
-                program.preassign_label_to_next_insn(grace_unmatched_loop);
-
-                if let Some(cursor_id) = hash_ctx.build_table_cursor_id {
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id,
-                        src_reg: match_reg,
-                        target_pc: done_grace_unmatched,
-                    });
-                }
 
                 emit_unmatched_row_conditions_and_loop(
                     program,
@@ -1417,18 +1388,10 @@ impl GraceHashLoop {
                     payload_regs(payload_dest_reg, num_payload),
                 )?;
 
-                program.preassign_label_to_next_insn(grace_next_unmatched);
-                program.emit_insn(Insn::HashNextUnmatched {
-                    hash_table_id: hash_table_reg,
-                    dest_reg: match_reg,
-                    target_pc: done_grace_unmatched,
-                    payload_dest_reg,
-                    num_payload,
+                Scope::new(program).run(EndUnmatchedBuildRows {
+                    rows: unmatched_rows,
+                    next_row: Place::seam_from_label(grace_next_unmatched),
                 });
-                program.emit_insn(Insn::Goto {
-                    target_pc: grace_unmatched_loop,
-                });
-                program.preassign_label_to_next_insn(done_grace_unmatched);
             }
         }
 
