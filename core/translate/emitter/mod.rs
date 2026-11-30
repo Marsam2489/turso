@@ -1576,18 +1576,13 @@ fn emit_cdc_insns_v1(
     });
     program.mark_last_insn_constant();
 
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: turso_cdc_registers + 1,
-        func: unixepoch_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(turso_cdc_registers + 1),
+    ));
 
     let change_type = match operation_mode {
         OperationMode::INSERT => 1,
@@ -1688,17 +1683,13 @@ fn emit_cdc_insns_v2(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: turso_cdc_registers + 1,
-        func: unixepoch_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(turso_cdc_registers + 1),
+    ));
 
     // change_txn_id = conn_txn_id(change_id)
     // First allocate the change id (the CDC rowid), then pass it to conn_txn_id
@@ -1706,17 +1697,14 @@ fn emit_cdc_insns_v2(
     // (see `emit_cdc_change_id`); in WAL mode it is a plain NewRowid.
     let candidate_reg = program.alloc_register();
     emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: candidate_reg,
-        dest: turso_cdc_registers + 2,
-        func: conn_txn_id_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+        crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+            candidate_reg,
+            1,
+        )),
+        crate::ops::Val::seam_from_register(turso_cdc_registers + 2),
+    ));
 
     // change_type
     let change_type = match operation_mode {
@@ -1812,33 +1800,26 @@ pub fn emit_cdc_commit_insns(
     program.mark_last_insn_constant();
 
     // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: regs + 1,
-        func: unixepoch_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(regs + 1),
+    ));
 
     // reg+2: change_txn_id = conn_txn_id(-1)
     // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: regs + 2,
-        func: conn_txn_id_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+        crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+            minus_one_reg,
+            1,
+        )),
+        crate::ops::Val::seam_from_register(regs + 2),
+    ));
 
     // reg+3: change_type = 2 (COMMIT)
     program.emit_int(2, regs + 3);
@@ -1899,18 +1880,14 @@ pub fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
     let autocommit_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: autocommit_reg,
-        func: is_autocommit_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(autocommit_reg),
+    ));
 
     // IfNot jumps when reg == 0 (not autocommit). Skip the COMMIT in that case.
     let skip_label = program.allocate_label();
@@ -1928,16 +1905,14 @@ pub fn emit_cdc_autocommit_commit(
             let minus_one_reg = program.alloc_register();
             program.emit_int(-1, minus_one_reg);
             let txn_id_reg = program.alloc_register();
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: minus_one_reg,
-                dest: txn_id_reg,
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
-            });
+            Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+                Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+                crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+                    minus_one_reg,
+                    1,
+                )),
+                crate::ops::Val::seam_from_register(txn_id_reg),
+            ));
             program.emit_insn(Insn::Eq {
                 lhs: txn_id_reg,
                 rhs: minus_one_reg,
@@ -1983,16 +1958,14 @@ pub fn emit_cdc_explicit_commit_insns(
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
     let txn_id_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: txn_id_reg,
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+        crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+            minus_one_reg,
+            1,
+        )),
+        crate::ops::Val::seam_from_register(txn_id_reg),
+    ));
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
     // `emit_cdc_commit_insns` recomputes `conn_txn_id(-1)` for the record itself; because the

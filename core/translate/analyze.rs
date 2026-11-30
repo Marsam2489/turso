@@ -1,16 +1,16 @@
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
 
 use crate::ast;
 use crate::{
     bail_parse_error,
-    function::{Func, FuncCtx, ScalarFunc},
+    function::{Func, ScalarFunc},
     ops::{
+        function_call::{CallFunctionOnValues, Computed},
         plain_rows::{OpenPlainTable, PlainTable, Root},
         schema_change::{CookieFlag, NewBtree, ReloadSchemaRows, SetSchemaCookie},
         stat_rows::{AddIndexStatRow, AddRowCountStat, DeleteStatRows, StartTableStats},
-        NewVal, Scope, Val, Value,
+        NewVal, Scope, Val, Vals, Value,
     },
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
@@ -351,16 +351,11 @@ fn emit_index_stats(
         value: n_cols as i64,
         dest: reg_chng,
     });
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: reg_chng,
-        dest: reg_accum,
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatInit),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
-    });
+    Scope::new(program).run(CallFunctionOnValues::new(
+        Func::Scalar(ScalarFunc::StatInit),
+        Computed::Values(Vals::seam_from_registers(reg_chng, 1)),
+        Val::seam_from_register(reg_accum),
+    ));
 
     // Labels for control flow
     let lbl_empty = program.allocate_label();
@@ -440,16 +435,12 @@ fn emit_index_stats(
     }
 
     program.preassign_label_to_next_insn(lbl_stat_push);
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: reg_accum,
-        dest: reg_accum,
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatPush),
-            arg_count: 2,
-            collation: CollationSeq::BINARY,
-        },
-    });
+    // The arguments are `reg_accum` and `reg_chng`.
+    Scope::new(program).run(CallFunctionOnValues::new(
+        Func::Scalar(ScalarFunc::StatPush),
+        Computed::Values(Vals::seam_from_registers(reg_accum, 2)),
+        Val::seam_from_register(reg_accum),
+    ));
 
     // Next iteration
     program.emit_insn(Insn::Next {
@@ -461,16 +452,11 @@ fn emit_index_stats(
 
     // stat_get(accum) to get the final stat string
     let reg_stat = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: reg_accum,
-        dest: reg_stat,
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatGet),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
-    });
+    Scope::new(program).run(CallFunctionOnValues::new(
+        Func::Scalar(ScalarFunc::StatGet),
+        Computed::Values(Vals::seam_from_registers(reg_accum, 1)),
+        Val::seam_from_register(reg_stat),
+    ));
 
     // Skip insert if stat is NULL (empty index)
     program.emit_insn(Insn::IsNull {

@@ -1,5 +1,9 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::ops::{
+    function_call::{CallFunctionOnValues, Computed, NoArguments},
+    Scope, Val,
+};
 use crate::schema::BTreeCharacteristics;
 use crate::vdbe::builder::CursorType;
 
@@ -84,41 +88,12 @@ fn emit_current_time_function(
     func: ScalarFunc,
     target_register: usize,
 ) -> Result<usize> {
-    emit_function_call(
-        program,
-        FuncCtx {
-            func: Func::Scalar(func),
-            arg_count: 0,
-            collation: CollationSeq::BINARY,
-        },
-        &[],
-        target_register,
-    )?;
+    Scope::new(program).run(CallFunctionOnValues::new(
+        Func::Scalar(func),
+        Computed::None(NoArguments::ResultRegister),
+        Val::seam_from_register(target_register),
+    ));
     Ok(target_register)
-}
-
-/// Emit a function call instruction with pre-allocated argument registers
-/// This is shared between different function call contexts
-pub fn emit_function_call(
-    program: &mut ProgramBuilder,
-    func_ctx: FuncCtx,
-    arg_registers: &[usize],
-    target_register: usize,
-) -> Result<()> {
-    let start_reg = if arg_registers.is_empty() {
-        target_register // If no arguments, use target register as start
-    } else {
-        arg_registers[0] // Use first argument register as start
-    };
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg,
-        dest: target_register,
-        func: func_ctx,
-    });
-
-    Ok(())
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures

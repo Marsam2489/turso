@@ -13,6 +13,7 @@
 pub mod aggregate;
 pub mod coroutine;
 pub mod eval;
+pub mod function_call;
 pub mod hash_join;
 pub mod index_build;
 pub mod plain_rows;

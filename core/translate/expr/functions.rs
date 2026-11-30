@@ -1,5 +1,9 @@
 use super::*;
 use crate::namespace::NamespaceId;
+use crate::ops::{
+    function_call::{Arguments, CallFunction, CallFunctionOnValues, Computed},
+    Scope, Val, Vals,
+};
 use crate::translate::roles;
 use crate::translate::sequence::emit_sequence_descriptor_literals;
 use crate::vdbe::builder::CursorType;
@@ -39,35 +43,26 @@ pub(super) fn translate_like_base(
     }
     match op {
         ast::LikeOperator::Like | ast::LikeOperator::Glob => {
-            let arg_count = if escape.is_some() { 3 } else { 2 };
-            let start_reg = program.alloc_registers(arg_count);
-            let mut constant_mask = 0;
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            if arg_count == 3 {
-                if let Some(escape) = escape {
-                    translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
-                }
-            }
-            if matches!(rhs.as_ref(), ast::Expr::Literal(_)) {
-                program.mark_last_insn_constant();
-                constant_mask = 1;
-            }
             let func = match op {
                 ast::LikeOperator::Like => ScalarFunc::Like,
                 ast::LikeOperator::Glob => ScalarFunc::Glob,
                 _ => unreachable!(),
             };
-            program.emit_insn(Insn::Function {
-                constant_mask,
-                start_reg,
-                dest: target_register,
-                func: FuncCtx {
+            Scope::new(program).run(CallFunction::new(
+                FuncCtx {
                     func: Func::Scalar(func),
-                    arg_count,
+                    arg_count: 0,
                     collation: CollationSeq::BINARY,
                 },
-            });
+                Arguments::LikeOperands {
+                    value: lhs,
+                    pattern: rhs,
+                    escape: escape.as_deref(),
+                },
+                Val::seam_from_register(target_register),
+                referenced_tables,
+                resolver,
+            ))?;
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         ast::LikeOperator::Match => {
@@ -85,21 +80,18 @@ pub(super) fn translate_like_base(
             let Some(func) = func else {
                 crate::bail_parse_error!("no such function: regexp");
             };
-            let arg_count = 2;
-            let start_reg = program.alloc_registers(arg_count);
             // regexp(pattern, haystack) — pattern is rhs, haystack is lhs
-            translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg,
-                dest: target_register,
-                func: FuncCtx {
+            Scope::new(program).run(CallFunction::new(
+                FuncCtx {
                     func,
-                    arg_count,
+                    arg_count: 0,
                     collation: CollationSeq::BINARY,
                 },
-            });
+                Arguments::ExprRefs(&[rhs, lhs]),
+                Val::seam_from_register(target_register),
+                referenced_tables,
+                resolver,
+            ))?;
         }
     }
 
@@ -117,21 +109,13 @@ pub(super) fn translate_function(
     target_register: usize,
     func_ctx: FuncCtx,
 ) -> Result<usize> {
-    let start_reg = program.alloc_registers(args.len());
-    let mut current_reg = start_reg;
-
-    for arg in args.iter() {
-        translate_expr(program, referenced_tables, arg, current_reg, resolver)?;
-        current_reg += 1;
-    }
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg,
-        dest: target_register,
-        func: func_ctx,
-    });
-
+    Scope::new(program).run(CallFunction::new(
+        func_ctx,
+        Arguments::Exprs(args),
+        Val::seam_from_register(target_register),
+        referenced_tables,
+        resolver,
+    ))?;
     Ok(target_register)
 }
 
@@ -274,11 +258,13 @@ pub(super) fn translate_sequence_function(
         // Function instruction performs argument validation and writes the
         // user-visible result into target_register. The handler no longer
         // mutates any in-memory atomic.
-        program.emit_insn(Insn::Function {
-            constant_mask: 0,
-            start_reg,
-            dest: target_register,
-            func: func_ctx,
+        Scope::new(program).run(CallFunctionOnValues {
+            collation: func_ctx.collation,
+            ..CallFunctionOnValues::new(
+                func_ctx.func,
+                Computed::Values(Vals::seam_from_registers(start_reg, args.len())),
+                Val::seam_from_register(target_register),
+            )
         });
 
         let empty_label = program.allocate_label();

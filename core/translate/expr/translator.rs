@@ -1,5 +1,9 @@
 use super::*;
 use crate::dialect::CastDecision;
+use crate::ops::{
+    function_call::{Arguments, CallFunction, NoArguments, ReadAs, Registers, ResultPlace},
+    Scope, Val,
+};
 use crate::types::StrictType;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
@@ -1150,6 +1154,9 @@ fn translate_function_call_expr(
         collation,
     };
 
+    // The caller owns the register of the result.
+    let into = Val::seam_from_register(target_register);
+
     match &func_ctx.func {
         func if func.is_aggregate() => {
             crate::bail_parse_error!(
@@ -1187,27 +1194,17 @@ fn translate_function_call_expr(
                 }
                 _ => Vec::new(),
             };
-            let total_count = args_count + argument_types.len();
-            let regs = program.alloc_registers(total_count);
-            for (i, arg_expr) in args.iter().enumerate() {
-                translate_expr(program, referenced_tables, arg_expr, regs + i, resolver)?;
-            }
-            for (i, type_name) in argument_types.into_iter().enumerate() {
-                program.emit_insn(Insn::String8 {
-                    value: type_name,
-                    dest: regs + args_count + i,
-                });
-            }
-
-            // Use shared function call helper
-            let arg_registers: Vec<usize> = (regs..regs + total_count).collect();
-            let func_ctx = FuncCtx {
-                arg_count: total_count,
-                ..func_ctx
-            };
-            emit_function_call(program, func_ctx, &arg_registers, target_register)?;
-
-            Ok(target_register)
+            run_call(
+                program,
+                CallFunction::new(
+                    func_ctx,
+                    Arguments::ExprsThenTexts(args, argument_types),
+                    into,
+                    referenced_tables,
+                    resolver,
+                ),
+                target_register,
+            )
         }
         #[cfg(feature = "json")]
         Func::Json(j) => match j {
@@ -1263,15 +1260,14 @@ fn translate_function_call_expr(
                         j.to_string()
                     );
                 }
-                let json_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], json_reg, resolver)?;
-                program.emit_insn(Insn::Function {
-                    constant_mask: 0,
-                    start_reg: json_reg,
-                    dest: target_register,
-                    func: func_ctx,
-                });
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             JsonFunc::JsonObject | JsonFunc::JsonbObject => {
                 let args = expect_arguments_even!(args, j);
@@ -1307,20 +1303,20 @@ fn translate_function_call_expr(
                     func_ctx,
                 )
             }
-            JsonFunc::JsonRemove => {
-                let start_reg = program.alloc_registers(args.len().max(1));
-                for (i, arg) in args.iter().enumerate() {
-                    // register containing result of each argument expression
-                    translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                }
-                program.emit_insn(Insn::Function {
-                    constant_mask: 0,
-                    start_reg,
-                    dest: target_register,
-                    func: func_ctx,
-                });
-                Ok(target_register)
-            }
+            JsonFunc::JsonRemove => run_call(
+                program,
+                CallFunction {
+                    no_arguments: NoArguments::FreshRegister,
+                    ..CallFunction::new(
+                        func_ctx,
+                        Arguments::Exprs(args),
+                        into,
+                        referenced_tables,
+                        resolver,
+                    )
+                },
+                target_register,
+            ),
             JsonFunc::JsonQuote => {
                 let args = expect_arguments_exact!(args, 1, j);
                 translate_function(
@@ -1348,106 +1344,135 @@ fn translate_function_call_expr(
         Func::Vector(vector_func) => match vector_func {
             VectorFunc::Vector | VectorFunc::Vector32 => {
                 let args = expect_arguments_exact!(args, 1, vector_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-
-                emit_function_call(program, func_ctx, &[start_reg], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::Vector32Sparse => {
                 let args = expect_arguments_exact!(args, 1, vector_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-
-                emit_function_call(program, func_ctx, &[start_reg], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::Vector64 => {
                 let args = expect_arguments_exact!(args, 1, vector_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-
-                emit_function_call(program, func_ctx, &[start_reg], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::Vector8 => {
                 let args = expect_arguments_exact!(args, 1, vector_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-
-                emit_function_call(program, func_ctx, &[start_reg], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::Vector1Bit => {
                 let args = expect_arguments_exact!(args, 1, vector_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-
-                emit_function_call(program, func_ctx, &[start_reg], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorExtract => {
                 let args = expect_arguments_exact!(args, 1, vector_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-
-                emit_function_call(program, func_ctx, &[start_reg], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorDistanceCos => {
                 let args = expect_arguments_exact!(args, 2, vector_func);
-                let regs = program.alloc_registers(2);
-                translate_expr(program, referenced_tables, &args[0], regs, resolver)?;
-                translate_expr(program, referenced_tables, &args[1], regs + 1, resolver)?;
-
-                emit_function_call(program, func_ctx, &[regs, regs + 1], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorDistanceL2 => {
                 let args = expect_arguments_exact!(args, 2, vector_func);
-                let regs = program.alloc_registers(2);
-                translate_expr(program, referenced_tables, &args[0], regs, resolver)?;
-                translate_expr(program, referenced_tables, &args[1], regs + 1, resolver)?;
-
-                emit_function_call(program, func_ctx, &[regs, regs + 1], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorDistanceJaccard => {
                 let args = expect_arguments_exact!(args, 2, vector_func);
-                let regs = program.alloc_registers(2);
-                translate_expr(program, referenced_tables, &args[0], regs, resolver)?;
-                translate_expr(program, referenced_tables, &args[1], regs + 1, resolver)?;
-
-                emit_function_call(program, func_ctx, &[regs, regs + 1], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorDistanceDot => {
                 let args = expect_arguments_exact!(args, 2, vector_func);
-                let regs = program.alloc_registers(2);
-                translate_expr(program, referenced_tables, &args[0], regs, resolver)?;
-                translate_expr(program, referenced_tables, &args[1], regs + 1, resolver)?;
-
-                emit_function_call(program, func_ctx, &[regs, regs + 1], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorConcat => {
                 let args = expect_arguments_exact!(args, 2, vector_func);
-                let regs = program.alloc_registers(2);
-                translate_expr(program, referenced_tables, &args[0], regs, resolver)?;
-                translate_expr(program, referenced_tables, &args[1], regs + 1, resolver)?;
-
-                emit_function_call(program, func_ctx, &[regs, regs + 1], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
             VectorFunc::VectorSlice => {
                 let args = expect_arguments_exact!(args, 3, vector_func);
-                let regs = program.alloc_registers(3);
-                translate_expr(program, referenced_tables, &args[0], regs, resolver)?;
-                translate_expr(program, referenced_tables, &args[1], regs + 1, resolver)?;
-                translate_expr(program, referenced_tables, &args[2], regs + 2, resolver)?;
-
-                emit_function_call(program, func_ctx, &[regs, regs + 2], target_register)?;
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
         },
         Func::Scalar(srf) => {
@@ -1481,14 +1506,20 @@ fn translate_function_call_expr(
                     if !args.is_empty() {
                         crate::bail_parse_error!("{} function with more than 0 arguments", srf);
                     }
-                    let start_reg = program.alloc_register();
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            no_arguments: NoArguments::FreshRegister,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::Char => translate_function(
                     program,
@@ -1529,16 +1560,20 @@ fn translate_function_call_expr(
 
                     Ok(target_register)
                 }
-                ScalarFunc::LastInsertRowid => {
-                    let regs = program.alloc_register();
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: regs,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
-                }
+                ScalarFunc::LastInsertRowid => run_call(
+                    program,
+                    CallFunction {
+                        no_arguments: NoArguments::FreshRegister,
+                        ..CallFunction::new(
+                            func_ctx,
+                            Arguments::Exprs(args),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        )
+                    },
+                    target_register,
+                ),
                 ScalarFunc::Concat => {
                     if args.is_empty() {
                         crate::bail_parse_error!(
@@ -1546,19 +1581,14 @@ fn translate_function_call_expr(
                             srf.to_string()
                         );
                     };
-                    // Allocate all registers upfront to ensure they're consecutive,
-                    // since translate_expr may allocate internal registers.
-                    let start_reg = program.alloc_registers(args.len());
-                    for (i, arg) in args.iter().enumerate() {
-                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::ConcatWs => {
                     if args.len() < 2 {
@@ -1568,29 +1598,20 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    let temp_register = program.alloc_registers(args.len() + 1);
-                    for (i, arg) in args.iter().enumerate() {
-                        translate_expr(
-                            program,
-                            referenced_tables,
-                            arg,
-                            temp_register + i + 1,
-                            resolver,
-                        )?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: temp_register + 1,
-                        dest: temp_register,
-                        func: func_ctx,
-                    });
-
-                    program.emit_insn(Insn::Copy {
-                        src_reg: temp_register,
-                        dst_reg: target_register,
-                        extra_amount: 0,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            result: ResultPlace::CopiedFromSlotBeforeArguments,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::IfNull => {
                     if args.len() != 2 {
@@ -1710,23 +1731,14 @@ fn translate_function_call_expr(
                             srf.to_string()
                         );
                     }
-                    let func_registers = program.alloc_registers(args.len());
-                    for (i, arg) in args.iter().enumerate() {
-                        let _ = translate_expr(
-                            program,
-                            referenced_tables,
-                            arg,
-                            func_registers + i,
-                            resolver,
-                        )?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: func_registers,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::Abs
                 | ScalarFunc::Lower
@@ -1745,71 +1757,81 @@ fn translate_function_call_expr(
                 | ScalarFunc::ZeroBlob
                 | ScalarFunc::SequenceWatermark => {
                     let args = expect_arguments_exact!(args, 1, srf);
-                    let start_reg = program.alloc_register();
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 #[cfg(feature = "fs")]
                 #[cfg(not(target_family = "wasm"))]
                 ScalarFunc::LoadExtension => {
                     let args = expect_arguments_exact!(args, 1, srf);
-                    let start_reg = program.alloc_register();
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::Random => {
                     if !args.is_empty() {
                         crate::bail_parse_error!("{} function with arguments", srf.to_string());
                     }
-                    let regs = program.alloc_register();
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: regs,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            no_arguments: NoArguments::FreshRegister,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 #[cfg(feature = "test_helper")]
                 ScalarFunc::TestNondetCounter => {
                     if !args.is_empty() {
                         crate::bail_parse_error!("{} function with arguments", srf.to_string());
                     }
-                    let regs = program.alloc_register();
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: regs,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            no_arguments: NoArguments::FreshRegister,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
-                ScalarFunc::Date | ScalarFunc::DateTime | ScalarFunc::JulianDay => {
-                    let start_reg = program.alloc_registers(args.len().max(1));
-                    for (i, arg) in args.iter().enumerate() {
-                        // register containing result of each argument expression
-                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
-                }
+                ScalarFunc::Date | ScalarFunc::DateTime | ScalarFunc::JulianDay => run_call(
+                    program,
+                    CallFunction {
+                        no_arguments: NoArguments::FreshRegister,
+                        ..CallFunction::new(
+                            func_ctx,
+                            Arguments::Exprs(args),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        )
+                    },
+                    target_register,
+                ),
                 ScalarFunc::Substr | ScalarFunc::Substring => {
                     if !(args.len() == 2 || args.len() == 3) {
                         crate::bail_parse_error!(
@@ -1818,86 +1840,73 @@ fn translate_function_call_expr(
                         )
                     }
 
-                    let str_reg = program.alloc_register();
-                    let start_reg = program.alloc_register();
-                    let length_reg = program.alloc_register();
-                    let str_reg =
-                        translate_expr(program, referenced_tables, &args[0], str_reg, resolver)?;
-                    let _ =
-                        translate_expr(program, referenced_tables, &args[1], start_reg, resolver)?;
-                    if args.len() == 3 {
-                        translate_expr(program, referenced_tables, &args[2], length_reg, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: str_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            registers: Registers::OneByOne { registers: 3 },
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::Hex => {
                     if args.len() != 1 {
                         crate::bail_parse_error!("hex function must have exactly 1 argument",);
                     }
-                    let start_reg = program.alloc_register();
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
-                ScalarFunc::UnixEpoch => {
-                    let start_reg = program.alloc_registers(args.len().max(1));
-                    for (i, arg) in args.iter().enumerate() {
-                        // register containing result of each argument expression
-                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
-                }
-                ScalarFunc::Time => {
-                    let start_reg = program.alloc_registers(args.len().max(1));
-                    for (i, arg) in args.iter().enumerate() {
-                        // register containing result of each argument expression
-                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
-                }
+                ScalarFunc::UnixEpoch => run_call(
+                    program,
+                    CallFunction {
+                        no_arguments: NoArguments::FreshRegister,
+                        ..CallFunction::new(
+                            func_ctx,
+                            Arguments::Exprs(args),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        )
+                    },
+                    target_register,
+                ),
+                ScalarFunc::Time => run_call(
+                    program,
+                    CallFunction {
+                        no_arguments: NoArguments::FreshRegister,
+                        ..CallFunction::new(
+                            func_ctx,
+                            Arguments::Exprs(args),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        )
+                    },
+                    target_register,
+                ),
                 ScalarFunc::TimeDiff => {
                     let args = expect_arguments_exact!(args, 2, srf);
 
-                    let start_reg = program.alloc_registers(2);
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    translate_expr(
+                    translate_function(
                         program,
+                        args,
                         referenced_tables,
-                        &args[1],
-                        start_reg + 1,
                         resolver,
-                    )?;
-
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::TotalChanges => {
                     if !args.is_empty() {
@@ -1906,14 +1915,20 @@ fn translate_function_call_expr(
                             srf.to_string()
                         );
                     }
-                    let start_reg = program.alloc_register();
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            no_arguments: NoArguments::FreshRegister,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::Trim
                 | ScalarFunc::LTrim
@@ -1922,47 +1937,52 @@ fn translate_function_call_expr(
                 | ScalarFunc::Unhex => {
                     let args = expect_arguments_max!(args, 2, srf);
 
-                    let start_reg = program.alloc_registers(args.len());
-                    for (i, arg) in args.iter().enumerate() {
-                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::Min => {
                     if args.is_empty() {
                         crate::bail_parse_error!("min function with no arguments");
                     }
-                    let start_reg = program.alloc_registers(args.len());
-                    translate_compared_args(program, referenced_tables, args, start_reg, resolver)?;
-
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            read_as: ReadAs::ValuesOfOneList,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::Max => {
                     if args.is_empty() {
                         crate::bail_parse_error!("min function with no arguments");
                     }
-                    let start_reg = program.alloc_registers(args.len());
-                    translate_compared_args(program, referenced_tables, args, start_reg, resolver)?;
-
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            read_as: ReadAs::ValuesOfOneList,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::Nullif | ScalarFunc::Instr => {
                     if args.len() != 2 {
@@ -1972,32 +1992,26 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    // Allocate both registers first to ensure they're consecutive,
-                    // since translate_expr may allocate internal registers.
-                    let first_reg = program.alloc_register();
-                    let second_reg = program.alloc_register();
-                    if matches!(srf, ScalarFunc::Nullif) {
-                        translate_compared_pair(
-                            program,
-                            referenced_tables,
-                            &args[0],
-                            &args[1],
-                            first_reg,
-                            second_reg,
-                            resolver,
-                        )?;
+                    let read_as = if matches!(srf, ScalarFunc::Nullif) {
+                        ReadAs::ComparedPair
                     } else {
-                        translate_expr(program, referenced_tables, &args[0], first_reg, resolver)?;
-                        translate_expr(program, referenced_tables, &args[1], second_reg, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: first_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-
-                    Ok(target_register)
+                        ReadAs::Written
+                    };
+                    run_call(
+                        program,
+                        CallFunction {
+                            registers: Registers::OneByOne { registers: 2 },
+                            read_as,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::SqliteVersion
                 | ScalarFunc::TursoVersion
@@ -2006,20 +2020,21 @@ fn translate_function_call_expr(
                         crate::bail_parse_error!("sqlite_version function with arguments");
                     }
 
-                    let output_register = program.alloc_register();
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: output_register,
-                        dest: output_register,
-                        func: func_ctx,
-                    });
-
-                    program.emit_insn(Insn::Copy {
-                        src_reg: output_register,
-                        dst_reg: target_register,
-                        extra_amount: 0,
-                    });
-                    Ok(target_register)
+                    run_call(
+                        program,
+                        CallFunction {
+                            no_arguments: NoArguments::ResultRegister,
+                            result: ResultPlace::CopiedFromTemporary,
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
                 ScalarFunc::Replace => {
                     if args.len() != 3 {
@@ -2029,47 +2044,35 @@ fn translate_function_call_expr(
                         )
                     }
 
-                    let str_reg = program.alloc_register();
-                    let pattern_reg = program.alloc_register();
-                    let replacement_reg = program.alloc_register();
-                    let _ =
-                        translate_expr(program, referenced_tables, &args[0], str_reg, resolver)?;
-                    let _ = translate_expr(
+                    run_call(
                         program,
-                        referenced_tables,
-                        &args[1],
-                        pattern_reg,
-                        resolver,
-                    )?;
-                    let _ = translate_expr(
-                        program,
-                        referenced_tables,
-                        &args[2],
-                        replacement_reg,
-                        resolver,
-                    )?;
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg: str_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                        CallFunction {
+                            registers: Registers::OneByOne { registers: 3 },
+                            ..CallFunction::new(
+                                func_ctx,
+                                Arguments::Exprs(args),
+                                into,
+                                referenced_tables,
+                                resolver,
+                            )
+                        },
+                        target_register,
+                    )
                 }
-                ScalarFunc::StrfTime => {
-                    let start_reg = program.alloc_registers(args.len().max(1));
-                    for (i, arg) in args.iter().enumerate() {
-                        // register containing result of each argument expression
-                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
-                    }
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
-                }
+                ScalarFunc::StrfTime => run_call(
+                    program,
+                    CallFunction {
+                        no_arguments: NoArguments::FreshRegister,
+                        ..CallFunction::new(
+                            func_ctx,
+                            Arguments::Exprs(args),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        )
+                    },
+                    target_register,
+                ),
                 ScalarFunc::Printf => translate_function(
                     program,
                     args,
@@ -2143,15 +2146,14 @@ fn translate_function_call_expr(
                             "table_columns_json_array() function must have exactly 1 argument",
                         );
                     }
-                    let start_reg = program.alloc_register();
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                    translate_function(
+                        program,
+                        args,
+                        referenced_tables,
+                        resolver,
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::BinRecordJsonObject => {
                     if args.len() != 2 {
@@ -2159,22 +2161,14 @@ fn translate_function_call_expr(
                             "bin_record_json_object() function must have exactly 2 arguments",
                         );
                     }
-                    let start_reg = program.alloc_registers(2);
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    translate_expr(
+                    translate_function(
                         program,
+                        args,
                         referenced_tables,
-                        &args[1],
-                        start_reg + 1,
                         resolver,
-                    )?;
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
-                    Ok(target_register)
+                        target_register,
+                        func_ctx,
+                    )
                 }
                 ScalarFunc::Attach => {
                     // ATTACH is handled by the attach.rs module, not here
@@ -2242,22 +2236,17 @@ fn translate_function_call_expr(
                 ScalarFunc::Cardinality => {
                     let env = TypeEnv::new(referenced_tables, resolver);
                     let dimensions = type_of(&args[0], &env).array_dimensions().max(1);
-                    let start_reg = program.alloc_registers(2);
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Integer {
-                        value: i64::from(dimensions),
-                        dest: start_reg + 1,
-                    });
-                    emit_function_call(
+                    run_call(
                         program,
-                        FuncCtx {
-                            arg_count: 2,
-                            ..func_ctx
-                        },
-                        &[start_reg, start_reg + 1],
+                        CallFunction::new(
+                            func_ctx,
+                            Arguments::ExprsThenInteger(&args[..1], i64::from(dimensions)),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        ),
                         target_register,
-                    )?;
-                    Ok(target_register)
+                    )
                 }
                 ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayLower
@@ -2402,63 +2391,57 @@ fn translate_function_call_expr(
                     crate::bail_parse_error!("{} function with arguments", math_func);
                 }
 
-                program.emit_insn(Insn::Function {
-                    constant_mask: 0,
-                    start_reg: 0,
-                    dest: target_register,
-                    func: func_ctx,
-                });
-                Ok(target_register)
+                run_call(
+                    program,
+                    CallFunction {
+                        no_arguments: NoArguments::RegisterZero,
+                        ..CallFunction::new(
+                            func_ctx,
+                            Arguments::Exprs(args),
+                            into,
+                            referenced_tables,
+                            resolver,
+                        )
+                    },
+                    target_register,
+                )
             }
 
             MathFuncArity::Unary => {
                 let args = expect_arguments_exact!(args, 1, math_func);
-                let start_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                program.emit_insn(Insn::Function {
-                    constant_mask: 0,
-                    start_reg,
-                    dest: target_register,
-                    func: func_ctx,
-                });
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
 
             MathFuncArity::Binary => {
                 let args = expect_arguments_exact!(args, 2, math_func);
-                let start_reg = program.alloc_registers(2);
-                let _ = translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                let _ = translate_expr(
+                translate_function(
                     program,
+                    args,
                     referenced_tables,
-                    &args[1],
-                    start_reg + 1,
                     resolver,
-                )?;
-                program.emit_insn(Insn::Function {
-                    constant_mask: 0,
-                    start_reg,
-                    dest: target_register,
-                    func: func_ctx,
-                });
-                Ok(target_register)
+                    target_register,
+                    func_ctx,
+                )
             }
 
             MathFuncArity::UnaryOrBinary => {
                 let args = expect_arguments_max!(args, 2, math_func);
 
-                let regs = program.alloc_registers(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    translate_expr(program, referenced_tables, arg, regs + i, resolver)?;
-                }
-
-                program.emit_insn(Insn::Function {
-                    constant_mask: 0,
-                    start_reg: regs,
-                    dest: target_register,
-                    func: func_ctx,
-                });
-                Ok(target_register)
+                translate_function(
+                    program,
+                    args,
+                    referenced_tables,
+                    resolver,
+                    target_register,
+                    func_ctx,
+                )
             }
         },
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -2484,6 +2467,19 @@ fn translate_function_call_expr(
         }
         Func::AlterTable(_) => unreachable!(),
     }
+}
+
+/// Emits `call`. In a function of its own so that the frame of
+/// [translate_function_call_expr], which is on the path of each nested
+/// expression, does not hold the operation of each of its arms.
+#[inline(never)]
+fn run_call(
+    program: &mut ProgramBuilder,
+    call: CallFunction,
+    target_register: usize,
+) -> Result<usize> {
+    Scope::new(program).run(call)?;
+    Ok(target_register)
 }
 
 #[inline(never)]

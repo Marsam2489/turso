@@ -1,4 +1,8 @@
 use super::*;
+use crate::ops::{
+    function_call::{CallFunctionOnValues, Computed},
+    Scope, Val,
+};
 use std::borrow::Cow;
 
 #[allow(clippy::too_many_arguments)]
@@ -95,28 +99,6 @@ fn emit_row_valued_binary_expr(
         emit_cond_jump(program, metadata, target_register);
     }
     Ok(target_register)
-}
-
-/// Function instructions read contiguous registers start_reg..start_reg+arg_count.
-/// The operands are in registers that [resolve_expr()] chose, which can be one
-/// shared register or two registers that are not next to each other, so copy
-/// them into a contiguous pair then.
-fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> usize {
-    if rhs == lhs + 1 {
-        return lhs;
-    }
-    let regs = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: lhs,
-        dst_reg: regs,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: rhs,
-        dst_reg: regs + 1,
-        extra_amount: 0,
-    });
-    regs
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -768,18 +750,7 @@ pub(super) fn emit_binary_insn(
                 ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
                 _ => unreachable!(),
             };
-            let start = contiguous_operands(program, lhs, rhs);
-
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func: Func::Json(json_func),
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
-            })
+            emit_binary_function(program, Func::Json(json_func), lhs, rhs, target_register)
         }
         ast::Operator::Concat => {
             if is_array(lhs_expr, referenced_tables, resolver)
@@ -800,17 +771,7 @@ pub(super) fn emit_binary_insn(
         }
         ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
             let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func,
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
-            });
+            emit_binary_function(program, func, lhs, rhs, target_register);
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
     }
@@ -1068,18 +1029,7 @@ pub(super) fn emit_binary_condition_insn(
                 ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
                 _ => unreachable!(),
             };
-            let start = contiguous_operands(program, lhs, rhs);
-
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func: Func::Json(json_func),
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
-            });
+            emit_binary_function(program, Func::Json(json_func), lhs, rhs, target_register);
             eval_result(program, target_register);
         }
         ast::Operator::Concat => {
@@ -1102,17 +1052,7 @@ pub(super) fn emit_binary_condition_insn(
         }
         ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
             let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func,
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
-            });
+            emit_binary_function(program, func, lhs, rhs, target_register);
             eval_result(program, target_register);
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
@@ -1161,4 +1101,20 @@ fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: 
         resolver.schema(),
     )
     .is_array()
+}
+
+/// Calls `func` on the two operands of a binary operator. The operands are in
+/// registers that [resolve_expr()] chose.
+fn emit_binary_function(
+    program: &mut ProgramBuilder,
+    func: Func,
+    lhs: usize,
+    rhs: usize,
+    target_register: usize,
+) {
+    Scope::new(program).run(CallFunctionOnValues::new(
+        func,
+        Computed::TwoValues(Val::seam_from_register(lhs), Val::seam_from_register(rhs)),
+        Val::seam_from_register(target_register),
+    ));
 }
