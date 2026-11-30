@@ -1,0 +1,472 @@
+//! State that a statement changes while it runs: flags, the LIMIT and OFFSET
+//! counters, and the key of the previous row.
+//!
+//! A value of this file keeps its value across the turns of a loop and
+//! across the calls of a subroutine. The handles are:
+//! - [`Flag`], with [`DeclareFlag`], [`SetFlag`], [`SkipWhenSet`],
+//!   [`SkipWhenTrue`] and [`LeaveWhenSet`];
+//! - [`Counter`], with [`InitLimit`], [`InitOffset`], [`SkipWhenLimitIsZero`]
+//!   and [`SkipOffsetRow`];
+//! - [`PreviousKey`], with [`DeclareKey`], [`ForgetKey`], [`WhenKeyChanges`]
+//!   and [`RememberKey`].
+//!
+//! A test that jumps forward over a part of the program gives a [`Skip`].
+//! The site emits the part and ends it with [`EndSkip`], and does not see
+//! the label.
+//!
+//! The paths in the comments are relative to `core/translate/`.
+
+use super::{
+    val::{Val, Vals},
+    Operation,
+};
+use crate::{
+    ast::{Expr, Literal},
+    translate::{emitter::Resolver, expr::translate_expr},
+    turso_assert_eq,
+    types::KeyInfo,
+    vdbe::{builder::ProgramBuilder, insn::Insn, BranchOffset},
+    LimboError, Result,
+};
+
+/// A part of the program that a test jumps over. The part is the code that
+/// the site emits from the test to [`EndSkip`].
+#[must_use = "EndSkip must end the part that the test jumps over"]
+pub struct Skip {
+    end: BranchOffset,
+}
+
+/// Ends the part that the test of `0` jumps over.
+pub struct EndSkip(pub Skip);
+
+impl Operation for EndSkip {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.preassign_label_to_next_insn(self.0.end);
+    }
+}
+
+/// A place of the program that hand-written code owns and that a test of
+/// this file jumps to.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    label: BranchOffset,
+}
+
+impl Place {
+    /// A seam of the migration: the handle of a label that hand-written
+    /// code allocated and places. Sites: the end of GROUP BY and the end of
+    /// an aggregate query without GROUP BY, which the code that emits a
+    /// result row also jumps to.
+    ///
+    /// Count the uses with `rg 'seam_from_label'`. The count can only go
+    /// down.
+    pub fn seam_from_label(label: BranchOffset) -> Self {
+        Self { label }
+    }
+}
+
+/// A value that is 0 or 1 and that the statement changes while it runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Flag {
+    reg: usize,
+}
+
+impl Flag {
+    /// The register of the flag, for the lowering of an operation in
+    /// another file of this folder.
+    pub(super) fn reg(self) -> usize {
+        self.reg
+    }
+}
+
+/// Gives a new flag. It has no value until a [`SetFlag`] runs.
+pub struct DeclareFlag;
+
+impl Operation for DeclareFlag {
+    type Output = Flag;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Flag {
+        Flag {
+            reg: program.alloc_register(),
+        }
+    }
+}
+
+/// Sets the flag to `to`.
+pub struct SetFlag {
+    pub flag: Flag,
+    pub to: bool,
+}
+
+impl Operation for SetFlag {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::Integer {
+            value: i64::from(self.to),
+            dest: self.flag.reg,
+        });
+    }
+}
+
+/// Jumps over the part that follows when the flag is set. Sites: the output
+/// subroutine of GROUP BY, which returns at once for a group with no row
+/// (`group_by.rs`).
+pub struct SkipWhenSet(pub Flag);
+
+impl Operation for SkipWhenSet {
+    type Output = Skip;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Skip {
+        let end = program.allocate_label();
+        program.emit_insn(Insn::IfPos {
+            reg: self.0.reg,
+            target_pc: end,
+            decrement_by: 0,
+        });
+        Skip { end }
+    }
+}
+
+/// Jumps to `to` when the flag is set. Sites: the abort flag of GROUP BY
+/// (`group_by.rs`).
+pub struct LeaveWhenSet {
+    pub flag: Flag,
+    pub to: Place,
+}
+
+impl Operation for LeaveWhenSet {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::IfPos {
+            reg: self.flag.reg,
+            target_pc: self.to.label,
+            decrement_by: 0,
+        });
+    }
+}
+
+/// Jumps over the part that follows when the value is true. A value that is
+/// NULL is not true.
+///
+/// This is not [`SkipWhenSet`]: it tests the truth of a value that can be
+/// other than 0 and 1. Sites: the test "this row does not give the bare
+/// columns" of GROUP BY (`group_by.rs`), and the test "the loop read a row"
+/// of an aggregate query without GROUP BY (`aggregation.rs`).
+pub struct SkipWhenTrue(pub Val);
+
+impl Operation for SkipWhenTrue {
+    type Output = Skip;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Skip {
+        let end = program.allocate_label();
+        program.emit_insn(Insn::If {
+            reg: self.0.reg,
+            target_pc: end,
+            jump_if_null: false,
+        });
+        Skip { end }
+    }
+}
+
+/// A number that the statement counts down while it runs: the rows that a
+/// LIMIT still lets through, or the rows that an OFFSET still skips.
+#[derive(Debug, Clone, Copy)]
+pub struct Counter {
+    reg: usize,
+}
+
+impl Counter {
+    /// A seam of the migration: the handle of a counter register that
+    /// hand-written code allocated. The terms of a compound SELECT get the
+    /// LIMIT and OFFSET counters through `TranslateCtx`, which holds
+    /// registers (`compound_select.rs`).
+    ///
+    /// Count the uses with `rg 'Counter::seam_from_register'`. The count
+    /// can only go down.
+    pub fn seam_from_register(reg: usize) -> Self {
+        Self { reg }
+    }
+}
+
+/// Sets the counter to the value of the LIMIT expression `expr`. The
+/// statement fails when the value is not an integer.
+///
+/// Sites: the LIMIT of a compound SELECT, without ORDER BY and with it
+/// (`compound_select.rs`).
+pub struct InitLimit<'a, 'r, 's> {
+    pub counter: Counter,
+    pub expr: &'a Expr,
+    pub resolver: &'r Resolver<'s>,
+}
+
+impl Operation for InitLimit<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let reg = self.counter.reg;
+        match self.expr {
+            Expr::Literal(Literal::Numeric(n)) => {
+                if let Ok(value) = n.parse::<i64>() {
+                    program.add_comment(program.offset(), "LIMIT counter");
+                    program.emit_insn(Insn::Integer { value, dest: reg });
+                } else {
+                    let value = n
+                        .parse::<f64>()
+                        .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
+                    program.emit_insn(Insn::Real { value, dest: reg });
+                    program.add_comment(program.offset(), "LIMIT counter");
+                    program.emit_insn(Insn::MustBeInt {
+                        reg,
+                        target_pc: None,
+                    });
+                }
+            }
+            _ => {
+                _ = translate_expr(program, None, self.expr, reg, self.resolver)?;
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::MustBeInt {
+                    reg,
+                    target_pc: None,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The LIMIT counter that an OFFSET counter is combined with.
+pub enum LimitOfOffset {
+    /// The query has a LIMIT. The lowering asserts it. Sites: a compound
+    /// SELECT without ORDER BY.
+    Required(Option<Counter>),
+    /// The query can have an OFFSET without a LIMIT. Then nothing is
+    /// combined. Sites: a compound SELECT with ORDER BY.
+    IfAny(Option<Counter>),
+}
+
+/// Sets the counter to the value of the OFFSET expression `expr`. The
+/// statement fails when the value is not an integer. With a LIMIT, the sum
+/// of both goes to a register that nothing reads, as in SQLite.
+///
+/// Sites: the OFFSET of a compound SELECT, without ORDER BY and with it
+/// (`compound_select.rs`).
+pub struct InitOffset<'a, 'r, 's> {
+    pub counter: Counter,
+    pub expr: &'a Expr,
+    pub resolver: &'r Resolver<'s>,
+    pub limit: LimitOfOffset,
+}
+
+impl Operation for InitOffset<'_, '_, '_> {
+    type Output = Result<()>;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let reg = self.counter.reg;
+        match self.expr {
+            Expr::Literal(Literal::Numeric(n)) => {
+                if let Ok(value) = n.parse::<i64>() {
+                    program.emit_insn(Insn::Integer { value, dest: reg });
+                } else {
+                    let value = n
+                        .parse::<f64>()
+                        .map_err(|_| LimboError::ParseError("invalid offset".to_string()))?;
+                    program.emit_insn(Insn::Real { value, dest: reg });
+                }
+            }
+            _ => {
+                _ = translate_expr(program, None, self.expr, reg, self.resolver)?;
+            }
+        }
+        program.add_comment(program.offset(), "OFFSET counter");
+        program.emit_insn(Insn::MustBeInt {
+            reg,
+            target_pc: None,
+        });
+        let limit = match self.limit {
+            LimitOfOffset::Required(limit) => {
+                Some(limit.expect("a compound SELECT with OFFSET and no ORDER BY has a LIMIT"))
+            }
+            LimitOfOffset::IfAny(limit) => limit,
+        };
+        if let Some(limit) = limit {
+            let combined_reg = program.alloc_register();
+            program.add_comment(program.offset(), "OFFSET + LIMIT");
+            program.emit_insn(Insn::OffsetLimit {
+                offset_reg: reg,
+                combined_reg,
+                limit_reg: limit.reg,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// What the test of a LIMIT counter does when the counter is NULL.
+pub enum NullLimit {
+    /// The part runs. Sites: the first term of a compound SELECT, and the
+    /// operators that set the destinations of their terms.
+    Runs,
+    /// The part is skipped. Sites: the right term of a UNION ALL.
+    Skips,
+}
+
+/// Jumps over the part that follows when the LIMIT counter is 0. Without a
+/// LIMIT, the part always runs.
+///
+/// Sites: the terms of a compound SELECT (`compound_select.rs`).
+pub struct SkipWhenLimitIsZero {
+    pub limit: Option<Counter>,
+    pub null: NullLimit,
+}
+
+impl Operation for SkipWhenLimitIsZero {
+    type Output = Skip;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Skip {
+        let end = program.allocate_label();
+        if let Some(limit) = self.limit {
+            program.emit_insn(Insn::IfNot {
+                reg: limit.reg,
+                target_pc: end,
+                jump_if_null: matches!(self.null, NullLimit::Skips),
+            });
+        }
+        Skip { end }
+    }
+}
+
+/// Counts the current row against the OFFSET: while the counter is above
+/// 0, it goes down by one and the statement jumps to `to`, which skips the
+/// row.
+///
+/// Sites: the one row of an aggregate query without GROUP BY
+/// (`aggregation.rs`).
+pub struct SkipOffsetRow {
+    pub offset: Counter,
+    pub to: Place,
+}
+
+impl Operation for SkipOffsetRow {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::IfPos {
+            reg: self.offset.reg,
+            target_pc: self.to.label,
+            decrement_by: 1,
+        });
+    }
+}
+
+/// The key of the previous row, for a loop that must see when the key
+/// changes.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviousKey {
+    start: usize,
+    count: usize,
+}
+
+/// Gives the place for a key of `0` columns. It has no value until a
+/// [`ForgetKey`] or a [`RememberKey`] runs.
+pub struct DeclareKey(pub usize);
+
+impl Operation for DeclareKey {
+    type Output = PreviousKey;
+
+    fn lower(self, program: &mut ProgramBuilder) -> PreviousKey {
+        PreviousKey {
+            start: program.alloc_registers(self.0),
+            count: self.0,
+        }
+    }
+}
+
+/// Sets each column of the key to NULL, so that the key of the first row is
+/// a change.
+pub struct ForgetKey(pub PreviousKey);
+
+impl Operation for ForgetKey {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let PreviousKey { start, count } = self.0;
+        program.emit_insn(Insn::Null {
+            dest: start,
+            dest_end: if count > 1 {
+                Some(start + count - 1)
+            } else {
+                None
+            },
+        });
+    }
+}
+
+/// Compares the key of the current row with the key of the previous row.
+/// The part that follows, up to [`EndSkip`], runs only when they differ.
+///
+/// `columns` gives the collation of each column of the key. Sites: the
+/// start of a new group of GROUP BY (`group_by.rs`).
+pub struct WhenKeyChanges {
+    pub previous: PreviousKey,
+    pub current: Vals,
+    pub columns: Vec<KeyInfo>,
+}
+
+impl Operation for WhenKeyChanges {
+    type Output = Skip;
+
+    fn lower(self, program: &mut ProgramBuilder) -> Skip {
+        turso_assert_eq!(
+            self.previous.count,
+            self.current.count,
+            "both keys have the same columns"
+        );
+        program.emit_insn(Insn::Compare {
+            start_reg_a: self.previous.start,
+            start_reg_b: self.current.start,
+            count: self.previous.count,
+            key_info: self.columns,
+        });
+        program.add_comment(
+            program.offset(),
+            "start new group if comparison is not equal",
+        );
+        let changed = program.allocate_label();
+        let same = program.allocate_label();
+        program.emit_insn(Insn::Jump {
+            target_pc_lt: changed,
+            target_pc_eq: same,
+            target_pc_gt: changed,
+        });
+        program.preassign_label_to_next_insn(changed);
+        Skip { end: same }
+    }
+}
+
+/// Makes the key of the current row the key of the previous row. The
+/// registers of the current key have no value afterwards.
+pub struct RememberKey {
+    pub previous: PreviousKey,
+    pub current: Vals,
+}
+
+impl Operation for RememberKey {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        turso_assert_eq!(
+            self.previous.count,
+            self.current.count,
+            "both keys have the same columns"
+        );
+        program.emit_insn(Insn::Move {
+            source_reg: self.current.start,
+            dest_reg: self.previous.start,
+            count: self.previous.count,
+        });
+    }
+}

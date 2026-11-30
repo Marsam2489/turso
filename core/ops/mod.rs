@@ -22,6 +22,7 @@ pub mod schema_change;
 pub mod schema_memory;
 pub mod sink;
 pub mod slot;
+pub mod state;
 pub mod statement;
 pub mod table_rows;
 pub mod table_storage;

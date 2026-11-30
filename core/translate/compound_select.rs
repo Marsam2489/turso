@@ -1,5 +1,12 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
+use crate::ast::{CompoundOperator, Expr, SortOrder};
+use crate::ops::{
+    state::{
+        Counter, EndSkip, InitLimit, InitOffset, LimitOfOffset, NullLimit, Skip,
+        SkipWhenLimitIsZero,
+    },
+    Scope,
+};
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
@@ -8,7 +15,6 @@ use crate::translate::emitter::{
     LimitCtx, Resolver, TranslateCtx,
 };
 use crate::translate::eqp::{EqpCompoundOp, EqpDetail, EqpSortMethod};
-use crate::translate::expr::translate_expr;
 use crate::translate::order_by::sorter_insert;
 use crate::translate::plan::{
     CompoundOrderByKey, EvalAt, Plan, QueryDestination, ResultSetColumn, SelectPlan, SubqueryOrigin,
@@ -17,7 +23,7 @@ use crate::translate::result_row::emit_columns_to_destination;
 use crate::translate::subquery::emit_non_from_clause_subqueries_for_eval_at;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{Insn, SorterOpenData};
-use crate::vdbe::{BranchOffset, CursorID};
+use crate::vdbe::CursorID;
 use crate::{emit_explain, LimboError};
 use tracing::instrument;
 
@@ -132,32 +138,11 @@ fn prepare_compound_select<'a>(
             .as_ref()
             .map(|limit| {
                 let reg = program.alloc_register();
-                match limit.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.add_comment(program.offset(), "LIMIT counter");
-                            program.emit_insn(Insn::Integer { value, dest: reg });
-                        } else {
-                            let value = n
-                                .parse::<f64>()
-                                .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                            program.emit_insn(Insn::Real { value, dest: reg });
-                            program.add_comment(program.offset(), "LIMIT counter");
-                            program.emit_insn(Insn::MustBeInt {
-                                reg,
-                                target_pc: None,
-                            });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(program, None, limit, reg, &right_most_ctx.resolver)?;
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg,
-                            target_pc: None,
-                        });
-                    }
-                }
+                Scope::new(program).run(InitLimit {
+                    counter: Counter::seam_from_register(reg),
+                    expr: limit,
+                    resolver: &right_most_ctx.resolver,
+                })?;
                 Ok::<_, LimboError>(LimitCtx::new_shared(reg))
             })
             .transpose()?
@@ -169,40 +154,12 @@ fn prepare_compound_select<'a>(
             .as_ref()
             .map(|offset_expr| {
                 let reg = program.alloc_register();
-                match offset_expr.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        // Compile-time constant offset
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.emit_insn(Insn::Integer { value, dest: reg });
-                        } else {
-                            let value = n.parse::<f64>().map_err(|_| {
-                                LimboError::ParseError("invalid offset".to_string())
-                            })?;
-                            program.emit_insn(Insn::Real { value, dest: reg });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(
-                            program,
-                            None,
-                            offset_expr,
-                            reg,
-                            &right_most_ctx.resolver,
-                        )?;
-                    }
-                }
-                program.add_comment(program.offset(), "OFFSET counter");
-                program.emit_insn(Insn::MustBeInt {
-                    reg,
-                    target_pc: None,
-                });
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg,
-                    combined_reg,
-                    limit_reg: limit_ctx.as_ref().unwrap().reg_limit,
-                });
+                Scope::new(program).run(InitOffset {
+                    counter: Counter::seam_from_register(reg),
+                    expr: offset_expr,
+                    resolver: &right_most_ctx.resolver,
+                    limit: LimitOfOffset::Required(limit_counter(limit_ctx)),
+                })?;
 
                 Ok::<_, LimboError>(reg)
             })
@@ -374,8 +331,8 @@ enum CompoundArmRows {
 /// A compound operator whose right term is emitted after all the terms on its left.
 struct CompoundArm {
     op: EqpCompoundOp,
-    /// The label after the bytecode of the operator.
-    end_label: BranchOffset,
+    /// The bytecode of the operator, which does not run when the LIMIT is 0.
+    end: Skip,
     /// The LIMIT and OFFSET that apply to the rows of the operator.
     limit_ctx: Option<LimitCtx>,
     offset_reg: Option<usize>,
@@ -403,14 +360,10 @@ fn emit_compound_select(
 ) -> crate::Result<()> {
     let mut arms = crate::alloc::Vec::try_with_capacity_ext(left.len())?;
     for term_idx in (1..=left.len()).rev() {
-        let end_label = program.allocate_label();
-        if let Some(limit_ctx) = &limit_ctx {
-            program.emit_insn(Insn::IfNot {
-                reg: limit_ctx.reg_limit,
-                target_pc: end_label,
-                jump_if_null: false,
-            });
-        }
+        let end = Scope::new(program).run(SkipWhenLimitIsZero {
+            limit: limit_counter(limit_ctx),
+            null: NullLimit::Runs,
+        });
         let (terms_before, terms_after) = left.split_at_mut(term_idx);
         let (plan, operator) = &mut terms_before[term_idx - 1];
         let right = match terms_after.first_mut() {
@@ -525,7 +478,7 @@ fn emit_compound_select(
         };
         arms.try_push(CompoundArm {
             op,
-            end_label,
+            end,
             limit_ctx,
             offset_reg,
             rows,
@@ -538,14 +491,10 @@ fn emit_compound_select(
         }
     }
 
-    let first_term_end = program.allocate_label();
-    if let Some(limit_ctx) = &limit_ctx {
-        program.emit_insn(Insn::IfNot {
-            reg: limit_ctx.reg_limit,
-            target_pc: first_term_end,
-            jump_if_null: false,
-        });
-    }
+    let first_term_end = Scope::new(program).run(SkipWhenLimitIsZero {
+        limit: limit_counter(limit_ctx),
+        null: NullLimit::Runs,
+    });
     let first_term = match left.first_mut() {
         Some((first_term, _)) => first_term,
         None => &mut *right_most,
@@ -561,7 +510,7 @@ fn emit_compound_select(
         offset_reg,
         reg_result_cols_start,
     )?;
-    program.preassign_label_to_next_insn(first_term_end);
+    Scope::new(program).run(EndSkip(first_term_end));
 
     for (term_idx, arm) in (1..).zip(arms.into_iter().rev()) {
         let right = match left.get_mut(term_idx) {
@@ -570,14 +519,10 @@ fn emit_compound_select(
         };
         match arm.rows {
             CompoundArmRows::UnionAll => {
-                let label_next_select = program.allocate_label();
-                if let Some(limit_ctx) = arm.limit_ctx {
-                    program.emit_insn(Insn::IfNot {
-                        reg: limit_ctx.reg_limit,
-                        target_pc: label_next_select,
-                        jump_if_null: true,
-                    });
-                }
+                let next_select = Scope::new(program).run(SkipWhenLimitIsZero {
+                    limit: limit_counter(arm.limit_ctx),
+                    null: NullLimit::Skips,
+                });
                 emit_compound_term(
                     program,
                     right,
@@ -589,7 +534,7 @@ fn emit_compound_select(
                     arm.offset_reg,
                     reg_result_cols_start,
                 )?;
-                program.preassign_label_to_next_insn(label_next_select);
+                Scope::new(program).run(EndSkip(next_select));
             }
             CompoundArmRows::Dedupe {
                 cursor_id,
@@ -648,10 +593,16 @@ fn emit_compound_select(
                 )?;
             }
         }
-        program.preassign_label_to_next_insn(arm.end_label);
+        Scope::new(program).run(EndSkip(arm.end));
     }
 
     Ok(())
+}
+
+/// The LIMIT counter of `limit_ctx`, for the operations. `LimitCtx` holds
+/// the register because the code that emits a term reads it.
+fn limit_counter(limit_ctx: Option<LimitCtx>) -> Option<Counter> {
+    limit_ctx.map(|limit_ctx| Counter::seam_from_register(limit_ctx.reg_limit))
 }
 
 /// Emits the query of one term of a compound SELECT. `limit_ctx` and `offset_reg` are the
@@ -1145,32 +1096,11 @@ fn emit_compound_order_by(
     let limit_ctx = limit
         .map(|limit_expr| {
             let reg = program.alloc_register();
-            match limit_expr {
-                Expr::Literal(Literal::Numeric(n)) => {
-                    if let Ok(value) = n.parse::<i64>() {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer { value, dest: reg });
-                    } else {
-                        let value = n
-                            .parse::<f64>()
-                            .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                        program.emit_insn(Insn::Real { value, dest: reg });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg,
-                            target_pc: None,
-                        });
-                    }
-                }
-                _ => {
-                    _ = translate_expr(program, None, limit_expr, reg, &right_most_ctx.resolver)?;
-                    program.add_comment(program.offset(), "LIMIT counter");
-                    program.emit_insn(Insn::MustBeInt {
-                        reg,
-                        target_pc: None,
-                    });
-                }
-            }
+            Scope::new(program).run(InitLimit {
+                counter: Counter::seam_from_register(reg),
+                expr: limit_expr,
+                resolver: &right_most_ctx.resolver,
+            })?;
             Ok::<_, LimboError>(reg)
         })
         .transpose()?;
@@ -1178,35 +1108,12 @@ fn emit_compound_order_by(
     let offset_reg = offset
         .map(|offset_expr| {
             let reg = program.alloc_register();
-            match offset_expr {
-                Expr::Literal(Literal::Numeric(n)) => {
-                    if let Ok(value) = n.parse::<i64>() {
-                        program.emit_insn(Insn::Integer { value, dest: reg });
-                    } else {
-                        let value = n
-                            .parse::<f64>()
-                            .map_err(|_| LimboError::ParseError("invalid offset".to_string()))?;
-                        program.emit_insn(Insn::Real { value, dest: reg });
-                    }
-                }
-                _ => {
-                    _ = translate_expr(program, None, offset_expr, reg, &right_most_ctx.resolver)?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg,
-                target_pc: None,
-            });
-            if let Some(limit_reg) = limit_ctx {
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg,
-                    combined_reg,
-                    limit_reg,
-                });
-            }
+            Scope::new(program).run(InitOffset {
+                counter: Counter::seam_from_register(reg),
+                expr: offset_expr,
+                resolver: &right_most_ctx.resolver,
+                limit: LimitOfOffset::IfAny(limit_ctx.map(Counter::seam_from_register)),
+            })?;
             Ok::<_, LimboError>(reg)
         })
         .transpose()?;

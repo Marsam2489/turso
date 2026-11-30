@@ -6,11 +6,15 @@
 //!   accumulator;
 //! - [`AggregateRowStep`], which does the same for an aggregate of a query,
 //!   with its FILTER and its ORDER BY;
-//! - [`AggregateFinal`], which turns an accumulator into the result.
+//! - [`AggregateFinal`], which turns an accumulator into the result;
+//! - [`DeclareBareColumnRows`], which gives the [`BareColumnRows`] of a loop:
+//!   the rows from which the loop reads the columns that are outside the
+//!   aggregate functions.
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
 use super::{
+    state::Flag,
     val::{Val, Vals},
     Operation,
 };
@@ -365,6 +369,100 @@ pub enum Duplicate {
     PlacedBySite,
 }
 
+/// The rows from which a loop over the rows of a group reads the bare
+/// columns: the columns that the query uses outside the aggregate functions.
+/// As in `updateAccumulator()` of SQLite (select.c), a query with a min() or
+/// a max() reads them from each row that sets a new minimum or maximum, and
+/// other queries read them from the first row of the group.
+///
+/// `BareColumnRowCheck` of `aggregation.rs` is the same rule for the
+/// hand-written loop of an aggregate query without GROUP BY.
+pub struct BareColumnRows {
+    /// The flag that is 0 on the first row of the group and 1 afterwards.
+    first_row_done: Flag,
+    /// The register that the steps of min() and max() write, or `None`
+    /// without a min() or a max().
+    best_row: Option<usize>,
+    /// Whether each min() and max() with a FILTER starts with `best_row`
+    /// set to `first_row_done`, so that the first row is read also when the
+    /// filters skip every step. As in SQLite, a query with GROUP BY always
+    /// does this, and a query without GROUP BY only when every min() and
+    /// max() has a FILTER: otherwise one without a FILTER steps on the
+    /// first row.
+    copies_first_row_flag: bool,
+}
+
+impl BareColumnRows {
+    /// The value that is not 0 when the loop does not read the bare columns
+    /// from the current row. Valid after the steps of the row.
+    pub fn row_is_skipped(&self) -> Val {
+        Val {
+            reg: self.best_row.unwrap_or_else(|| self.first_row_done.reg()),
+        }
+    }
+
+    /// Emits what comes before the FILTER of `aggregate`, and gives the
+    /// place that its step reports a new minimum or maximum in.
+    fn lower_before_step(
+        &self,
+        program: &mut ProgramBuilder,
+        aggregate: &Aggregate,
+    ) -> Option<Val> {
+        let reg = self
+            .best_row
+            .filter(|_| matches!(aggregate.func, AggFunc::Min | AggFunc::Max))?;
+        if self.copies_first_row_flag && aggregate.filter_expr.is_some() {
+            program.emit_insn(Insn::Copy {
+                src_reg: self.first_row_done.reg(),
+                dst_reg: reg,
+                extra_amount: 0,
+            });
+        }
+        Some(Val { reg })
+    }
+}
+
+/// Gives the [`BareColumnRows`] of a loop over the rows of a group.
+/// `first_row_done` is the flag that the loop sets after the first row of
+/// each group.
+///
+/// Sites: the loop of GROUP BY (`group_by.rs`).
+pub struct DeclareBareColumnRows<'a> {
+    pub aggregates: &'a [Aggregate],
+    pub first_row_done: Flag,
+    pub grouped: bool,
+}
+
+impl Operation for DeclareBareColumnRows<'_> {
+    type Output = BareColumnRows;
+
+    fn lower(self, program: &mut ProgramBuilder) -> BareColumnRows {
+        let mut minmax = self
+            .aggregates
+            .iter()
+            .filter(|agg| matches!(agg.func, AggFunc::Min | AggFunc::Max))
+            .peekable();
+        let best_row = minmax.peek().is_some().then(|| program.alloc_register());
+        BareColumnRows {
+            first_row_done: self.first_row_done,
+            best_row,
+            copies_first_row_flag: self.grouped || minmax.all(|agg| agg.filter_expr.is_some()),
+        }
+    }
+}
+
+/// Where the step of a min() or a max() reports that the row is the new
+/// minimum or maximum. See [`AccumulatorStep::best_row`].
+pub enum BestRow<'a> {
+    /// In the place that the site gives, or nowhere. Sites: the callers of
+    /// `emit_aggregate_step` (`aggregation.rs`), which hand-written code
+    /// calls.
+    Given(Option<Val>),
+    /// In the place of these rows. The step first prepares the place.
+    /// Sites: the steps of GROUP BY (`group_by.rs`).
+    Of(&'a BareColumnRows),
+}
+
 /// The step of an aggregate of a query for the current row.
 ///
 /// An aggregate with ORDER BY does not step here. The row goes to the
@@ -376,8 +474,7 @@ pub struct AggregateRowStep<'a, 'r, 's> {
     pub args: AggArgumentSource<'a>,
     pub into: Val,
     pub resolver: &'r Resolver<'s>,
-    /// See [`AccumulatorStep::best_row`].
-    pub best_row: Option<Val>,
+    pub best_row: BestRow<'a>,
     /// The FILTER of the aggregate. A row for which it is false or NULL
     /// does not step.
     pub filter: Option<&'a ast::Expr>,
@@ -388,6 +485,10 @@ impl Operation for AggregateRowStep<'_, '_, '_> {
     type Output = Result<()>;
 
     fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
+        let best_row = match self.best_row {
+            BestRow::Given(best_row) => best_row,
+            BestRow::Of(rows) => rows.lower_before_step(program, self.aggregate),
+        };
         let filtered_out = match self.filter {
             Some(filter) => {
                 let label = program.allocate_label();
@@ -415,7 +516,7 @@ impl Operation for AggregateRowStep<'_, '_, '_> {
                 into: self.into,
                 resolver: self.resolver,
                 fraction: self.aggregate.fraction_reg.map(|reg| Val { reg }),
-                best_row: self.best_row,
+                best_row,
             }
             .lower(program)?,
             Some(sorter) => lower_row_to_sorter(

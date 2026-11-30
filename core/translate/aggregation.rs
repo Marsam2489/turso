@@ -5,7 +5,8 @@ pub use crate::ops::aggregate::AggArgumentSource;
 use crate::{
     function::AggFunc,
     ops::{
-        aggregate::{AccumulatorStep, AggregateFinal, AggregateRowStep, Duplicate},
+        aggregate::{AccumulatorStep, AggregateFinal, AggregateRowStep, BestRow, Duplicate},
+        state::{Counter, EndSkip, Place, SkipOffsetRow, SkipWhenTrue},
         Scope, Val, Vals,
     },
     schema::Table,
@@ -109,10 +110,9 @@ pub fn emit_ungrouped_aggregation<'a>(
     // row. The offset is decremented because the arms of a compound SELECT
     // share it, so the rows of the later arms must see that this row was skipped.
     if let Some(offset_reg) = t_ctx.reg_offset {
-        program.emit_insn(Insn::IfPos {
-            reg: offset_reg,
-            target_pc: end_label,
-            decrement_by: 1,
+        Scope::new(program).run(SkipOffsetRow {
+            offset: Counter::seam_from_register(offset_reg),
+            to: Place::seam_from_label(end_label),
         });
     }
 
@@ -126,13 +126,9 @@ pub fn emit_ungrouped_aggregation<'a>(
     // Without NullRow, Column instructions would read stale data from that row instead
     // of returning NULL.
     if let Some(once_flag) = t_ctx.reg_nonagg_emit_once_flag {
-        let skip_nonagg_eval = program.allocate_label();
         // If once-flag is non-zero (loop ran at least once), skip evaluation
-        program.emit_insn(Insn::If {
-            reg: once_flag,
-            target_pc: skip_nonagg_eval,
-            jump_if_null: false,
-        });
+        let loop_read_a_row =
+            Scope::new(program).run(SkipWhenTrue(Val::seam_from_register(once_flag)));
         // Set all table cursors to NullRow so that Column instructions return NULL
         // instead of leaking stale values from the last scanned (but non-matching) row.
         // Also null out coroutine output registers for CTEs/subqueries.
@@ -192,7 +188,7 @@ pub fn emit_ungrouped_aggregation<'a>(
                 )?;
             }
         }
-        program.preassign_label_to_next_insn(skip_nonagg_eval);
+        Scope::new(program).run(EndSkip(loop_read_a_row));
     }
 
     // Emit the result row (if we didn't skip it due to HAVING or OFFSET).
@@ -368,7 +364,7 @@ pub fn emit_aggregate_step(
         args: source,
         into: Val::seam_from_register(target_register),
         resolver,
-        best_row: minmax_keeps_best_reg.map(Val::seam_from_register),
+        best_row: BestRow::Given(minmax_keeps_best_reg.map(Val::seam_from_register)),
         filter: None,
         duplicate: Duplicate::PlacedBySite,
     })?;
