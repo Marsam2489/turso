@@ -96,7 +96,7 @@ impl From<&str> for Value {
 
 impl Value {
     /// The number of columns that the value fills.
-    fn columns(&self) -> usize {
+    pub(super) fn columns(&self) -> usize {
         match self {
             Self::Nulls { columns } => *columns,
             Self::Checkpoint { .. } => 3,
@@ -111,7 +111,8 @@ impl Value {
         }
     }
 
-    fn lower(self, program: &mut ProgramBuilder, dest: usize) {
+    /// Writes the value to the registers from `dest`.
+    pub(super) fn lower(self, program: &mut ProgramBuilder, dest: usize) {
         program.emit_insn(match self {
             Self::Int(value) => Insn::Integer { value, dest },
             Self::Int64(value) => Insn::Int64 {

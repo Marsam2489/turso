@@ -11,6 +11,7 @@
 //! implemented.
 
 mod row;
+pub mod table_rows;
 
 pub use row::{EmitRow, RowBuffer, Value};
 

@@ -188,5 +188,5 @@ used. It may not share a register that was not shared, or stop sharing one that 
 | Constant result row (5.2): `EmitRow`, `RowBuffer`, `Value` | Done. Used by all result rows of `core/translate/pragma.rs`. |
 | Handles of section 3 other than `RowBuffer` | Not started. |
 | Function call (5.3) | Not started. |
-| Rows of an internal table (5.1) | Not started here. A first form is on tursodatabase/turso#12698. |
+| Rows of an internal table (5.1): `table_rows.rs` with `OpenTableForWrite`, `InsertRow`, `DeleteRow`, `ChangeRows`, `ApplyToCatalog` and the handle `Val` | Done for `roles.rs`, `auth_members.rs` and `descriptions.rs` of `postgres/frontend/`, with the bytecode of before. The options (`InsertOrder`, `ChangeCounts`, `OnDuplicate`, `IfMissing`, `IndexKeys`, `Overwrite`) have only the variants that these sites use. Not started: `classes.rs` (oid allocation, a scan that stops at the first row, a row that is read in full, the MVCC `Delete` before an overwrite, index entry before row), `sqlite_schema` rows in `core/translate/`, and the one-tree `Change { rows, each, then }` form of 5.1. |
 | `Raw`, and the count of raw emission for each file | Not started. |
