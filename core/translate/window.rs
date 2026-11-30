@@ -12,10 +12,10 @@ use crate::ops::eval::{bind_expr, Is, JumpIf};
 use crate::ops::row_write::RowidOfCursor;
 use crate::ops::state::{
     BranchOnKeys, Cell, CountOne, Counter, DeclareCell, DeclareCounter, DeclareKey, EmptyCell,
-    EndSkip, ForgetKey, JumpWhenFilled, KeepKey, KeyOperands, PreviousKey, SetCount, SkipOffsetRow,
+    ForgetKey, JumpWhenFilled, KeepKey, KeyOperands, PreviousKey, SetCount, SkipOffsetRow,
     SubtractFrom,
 };
-use crate::ops::subroutine::{BeginSub, Call, DeclareSub, Entry, Return, ReturnOrContinue, Sub};
+use crate::ops::subroutine::{Call, DeclareSub, Entry, Sub};
 use crate::ops::temp_store::{
     AppendRow, ClearTempTable, DeleteRowUnderCursor, OpenSecondCursor, OpenTempTable, TempTable,
 };
@@ -25,7 +25,8 @@ use crate::ops::window_frame::{
     RemoveFromFrameExtremes, ResetFrameExtremes, SetFrameOffset, Side,
 };
 use crate::ops::{
-    CopyVal, DeclareVals, Jump, NewTarget, OpenCursor, Operation, PlaceTarget, Scope, Target, Vals,
+    Block, CopyVal, DeclareVals, Jump, OpenCursor, PlaceTarget, Repeat, Scope, Target, TryOpens,
+    Vals,
 };
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, Table};
 use crate::schema::{RangeOffsets, TypeDef};
@@ -691,7 +692,7 @@ pub struct WindowMetadata<'a> {
 /// in the index — one code path serves both. The index is ephemeral: it
 /// exists only for the duration of this query.
 fn allocate_window_minmax(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     window: &Window,
     table_references: &TableReferences,
     resolver: &Resolver,
@@ -719,7 +720,11 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: format!("window_minmax_{}_{}", program.offset().as_offset_int(), i),
+            name: format!(
+                "window_minmax_{}_{}",
+                cx.seam_program().offset().as_offset_int(),
+                i
+            ),
             table_name: String::new(),
             root_page: 0,
             columns: crate::alloc::vec![
@@ -747,7 +752,7 @@ fn allocate_window_minmax(
             on_conflict: None,
             constraint_name: None,
         });
-        states.push(Some(run(program, OpenFrameExtremes(index))));
+        states.push(Some(cx.run(OpenFrameExtremes(index))));
     }
     Ok(states)
 }
@@ -766,9 +771,6 @@ pub struct WindowLabels {
     /// repeated at every emit site. Mirrors SQLite's `addrGosub`
     /// (window.c:1988).
     pub row_output: Sub,
-    /// The instruction just past all window processing; control
-    /// jumps here once the input rows have run out.
-    pub window_processing_end: Target,
 }
 
 /// One of the three cursors that walk the buffered rows of a partition.
@@ -1008,7 +1010,7 @@ fn build_order_by_key_info(
 /// it, but only once a partition is actually processed — a statement
 /// over an empty table never evaluates the offset and never errors.
 fn emit_frame_offset(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     plan: &SelectPlan,
     resolver: &Resolver,
     expr: &Expr,
@@ -1017,15 +1019,12 @@ fn emit_frame_offset(
     pos: FrameEdge,
 ) -> Result<()> {
     let is_constant = is_constant_frame_offset(expr, resolver)?;
-    run(
-        program,
-        SetFrameOffset {
-            counter,
-            expr: is_constant.then_some(expr),
-            tables: &plan.table_references,
-            resolver,
-        },
-    )?;
+    cx.run(SetFrameOffset {
+        counter,
+        expr: is_constant.then_some(expr),
+        tables: &plan.table_references,
+        resolver,
+    })?;
     let integer_only = match mode {
         crate::ast::FrameMode::Range => {
             let window = plan.window.as_ref().expect("missing window");
@@ -1037,18 +1036,15 @@ fn emit_frame_offset(
         }
         crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
-    run(
-        program,
-        CheckFrameOffset {
-            counter,
-            accepts: if integer_only {
-                OffsetValues::Integers
-            } else {
-                OffsetValues::Numbers
-            },
-            edge: pos,
+    cx.run(CheckFrameOffset {
+        counter,
+        accepts: if integer_only {
+            OffsetValues::Integers
+        } else {
+            OffsetValues::Numbers
         },
-    );
+        edge: pos,
+    });
     Ok(())
 }
 
@@ -1091,6 +1087,7 @@ impl EmitWindow {
         result_columns: &'a [ResultSetColumn],
         order_by: &'a [(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     ) -> crate::Result<()> {
+        let cx = &mut Scope::new(program);
         let joined_tables = &plan.joined_tables();
         turso_assert_eq!(joined_tables.len(), 1, "expected only one joined table");
 
@@ -1144,26 +1141,20 @@ impl EmitWindow {
                 )
             }))
         .then(|| FrameCounters {
-            left: run(program, DeclareCounter),
-            entered: run(program, DeclareCounter),
+            left: cx.run(DeclareCounter),
+            entered: cx.run(DeclareCounter),
         });
         let (frame_first_rowid, frame_last_rowid) = if window.frame.exclude.is_some() {
-            let first = run(program, DeclareCounter);
-            let last = run(program, DeclareCounter);
-            run(
-                program,
-                SetCount {
-                    counter: first,
-                    to: 1,
-                },
-            );
-            run(
-                program,
-                SetCount {
-                    counter: last,
-                    to: 0,
-                },
-            );
+            let first = cx.run(DeclareCounter);
+            let last = cx.run(DeclareCounter);
+            cx.run(SetCount {
+                counter: first,
+                to: 1,
+            });
+            cx.run(SetCount {
+                counter: last,
+                to: 0,
+            });
             (Some(first), Some(last))
         } else {
             (None, None)
@@ -1171,15 +1162,15 @@ impl EmitWindow {
         // `csr_current` is the primary cursor on the ephemeral buffer;
         // the others are duplicates that share the same B-tree with
         // independent positions.
-        let csr_current = run(program, OpenTempTable(buffer_table));
-        let csr_write = run(program, OpenSecondCursor(&csr_current));
-        let csr_end = run(program, OpenSecondCursor(&csr_current));
+        let csr_current = cx.run(OpenTempTable(buffer_table));
+        let csr_write = cx.run(OpenSecondCursor(&csr_current));
+        let csr_end = cx.run(OpenSecondCursor(&csr_current));
         // `csr_start` follows the start of the frame. Only needed when the
         // frame start can move off the first row of the partition (ntile,
         // percent_rank, cume_dist); AggInverse reads from this cursor as
         // rows drop off the start of the frame.
         let has_moving_start = !matches!(window.frame.start, FrameBound::UnboundedPreceding);
-        let csr_start = has_moving_start.then(|| run(program, OpenSecondCursor(&csr_current)));
+        let csr_start = has_moving_start.then(|| cx.run(OpenSecondCursor(&csr_current)));
         // `csr_app` either seeks positional values or scans the inclusive
         // frame bounds for an explicit EXCLUDE clause.
         let needs_csr_app = window.frame.exclude.is_some()
@@ -1194,16 +1185,15 @@ impl EmitWindow {
                     ),
                 )
             });
-        let csr_app = needs_csr_app.then(|| run(program, OpenSecondCursor(&csr_current)));
-        let minmax =
-            allocate_window_minmax(program, window, &plan.table_references, &t_ctx.resolver)?;
+        let csr_app = needs_csr_app.then(|| cx.run(OpenSecondCursor(&csr_current)));
+        let minmax = allocate_window_minmax(cx, window, &plan.table_references, &t_ctx.resolver)?;
 
         // Window function processing is similar to aggregation processing in how results are mapped
         // to registers. Each function expression is bound to its result. Later, when bytecode
         // generation encounters the expression, the value is copied from the result instead of
         // generating code to evaluate the expression.
-        let accumulators = run(program, DeclareVals(window_function_count));
-        let results = run(program, DeclareVals(window_function_count));
+        let accumulators = cx.run(DeclareVals(window_function_count));
+        let results = cx.run(DeclareVals(window_function_count));
         for (i, func) in window.functions.iter().enumerate() {
             // Bind the rewritten form (when available) so lookups against the
             // result-column / ORDER-BY expressions — which were rewritten to
@@ -1224,7 +1214,7 @@ impl EmitWindow {
             order_by,
             &src_table.internal_id,
         )?;
-        let carried_columns = run(program, DeclareVals(expressions_referencing_subquery.len()));
+        let carried_columns = cx.run(DeclareVals(expressions_referencing_subquery.len()));
         for (i, (expr, _)) in expressions_referencing_subquery.iter().enumerate() {
             bind_expr(
                 &mut t_ctx.resolver,
@@ -1234,46 +1224,45 @@ impl EmitWindow {
         }
 
         let labels = WindowLabels {
-            flush_buffer: run(program, DeclareSub),
-            row_output: run(program, DeclareSub),
-            window_processing_end: run(program, NewTarget),
+            flush_buffer: cx.run(DeclareSub),
+            row_output: cx.run(DeclareSub),
         };
         // An empty cell means that the partition has no row in the buffer
         // yet. Each partition key starts as NULL.
-        let rowid = run(program, DeclareCell);
-        run(program, EmptyCell(rowid));
+        let rowid = cx.run(DeclareCell);
+        cx.run(EmptyCell(rowid));
         let partition = (partition_by_len > 0).then(|| {
-            let key = run(program, DeclareKey(partition_by_len));
-            run(program, ForgetKey(key));
+            let key = cx.run(DeclareKey(partition_by_len));
+            cx.run(ForgetKey(key));
             key
         });
         // The compare of two ORDER BY keys names the key with the lower
         // registers first. So this must stay before the peer keys.
-        let new_order_by = (order_by_len > 0).then(|| run(program, DeclareVals(order_by_len)));
+        let new_order_by = (order_by_len > 0).then(|| cx.run(DeclareVals(order_by_len)));
         // Peer tracking only runs under RANGE / GROUPS — under
         // ROWS a row is never compared against its neighbours to
         // see if they are peers, so all of these stay `None`.
         // Mirrors SQLite's `regPeer` allocation gate at
         // window.c:2892-2896.
         let is_peer_tracked = window.frame.mode != crate::ast::FrameMode::Rows && order_by_len > 0;
-        let source_peer_values = is_peer_tracked.then(|| run(program, DeclareKey(order_by_len)));
+        let source_peer_values = is_peer_tracked.then(|| cx.run(DeclareKey(order_by_len)));
         let cursor_peer_values = CursorPeerValues([
             // Start: only when the frame start can move — that
             // is the only case with a `csr_start` to track.
-            (is_peer_tracked && has_moving_start).then(|| run(program, DeclareKey(order_by_len))),
-            is_peer_tracked.then(|| run(program, DeclareKey(order_by_len))),
-            is_peer_tracked.then(|| run(program, DeclareKey(order_by_len))),
+            (is_peer_tracked && has_moving_start).then(|| cx.run(DeclareKey(order_by_len))),
+            is_peer_tracked.then(|| cx.run(DeclareKey(order_by_len))),
+            is_peer_tracked.then(|| cx.run(DeclareKey(order_by_len))),
         ]);
         let start_offset = matches!(
             window.frame.start,
             FrameBound::Preceding(_) | FrameBound::Following(_)
         )
-        .then(|| run(program, DeclareCounter));
+        .then(|| cx.run(DeclareCounter));
         let end_offset = matches!(
             window.frame.end,
             FrameBound::Preceding(_) | FrameBound::Following(_)
         )
-        .then(|| run(program, DeclareCounter));
+        .then(|| cx.run(DeclareCounter));
 
         t_ctx.meta_window = Some(Box::new(WindowMetadata {
             labels,
@@ -1355,6 +1344,7 @@ impl EmitWindow {
         t_ctx: &mut TranslateCtx,
         plan: &SelectPlan,
     ) -> crate::Result<()> {
+        let cx = &mut Scope::new(program);
         let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
         let window = plan.window.as_ref().expect("missing window");
 
@@ -1363,465 +1353,420 @@ impl EmitWindow {
         let cursors = meta.cursors.clone();
         let minmax = meta.minmax.clone();
 
-        emit_load_order_by_columns(program, window, &registers);
-        emit_flush_buffer_if_new_partition(
-            program,
-            &labels,
-            &registers,
-            window,
-            plan,
-            &t_ctx.resolver,
-        )?;
+        emit_load_order_by_columns(cx, window, &registers);
+        emit_flush_buffer_if_new_partition(cx, &labels, &registers, window, plan, &t_ctx.resolver)?;
 
         // `rowid_reg` was NULL'd at partition entry; it stays NULL until the
         // first Insert of this partition. That tells the two branches apart:
         // the first row of a partition needs one-time setup, while every
         // later row just adds itself to the totals (AGGSTEP) and emits a
         // result (RETURN_ROW).
-        let label_subsequent = run(program, NewTarget);
-        let label_step_end = run(program, NewTarget);
-        run(
-            program,
-            JumpWhenFilled {
-                cell: registers.rowid,
-                to: label_subsequent,
-            },
-        );
-
-        // --- FIRST ROW OF PARTITION ---
-        if let (Some(new_ob), Some(source_peer_values)) =
-            (registers.new_order_by, registers.source_peer_values)
-        {
-            // Seed the source-row peer reference and every per-cursor
-            // peer reference with the first row's ORDER BY values.
-            // Mirrors SQLite's init at `window.c:2972-2976` (regNewPeer
-            // → regPeer → s.start.reg / current.reg / end.reg).
-            program.add_comment(
-                program.offset(),
-                "initialize peer-reference registers for new partition",
-            );
-            run(
-                program,
-                KeepKey {
-                    previous: source_peer_values,
-                    current: new_ob,
-                },
-            );
-            for cursor_peer_values in registers.cursor_peer_values.allocated() {
-                run(
-                    program,
-                    KeepKey {
-                        previous: cursor_peer_values,
-                        current: source_peer_values.values(),
-                    },
-                );
-            }
-        }
-        program.add_comment(program.offset(), "reset accumulator registers");
-        run(program, ClearAccumulators(registers.accumulators));
-        // Reset every min/max index and its insertion sequence at a partition
-        // boundary. Mirrors windowInitAccum (window.c:2000-2009).
-        for extremes in minmax.iter().flatten() {
-            run(program, ResetFrameExtremes(*extremes));
-        }
-        // Zero the frame-index counters for the new partition. Mirrors
-        // `windowInitAccum`'s regApp reset (window.c:2010-2013).
-        if let Some(frame_counters) = registers.frame_counters {
-            run(
-                program,
-                SetCount {
-                    counter: frame_counters.left,
-                    to: 0,
-                },
-            );
-            run(
-                program,
-                SetCount {
-                    counter: frame_counters.entered,
-                    to: 0,
-                },
-            );
-        }
-        // The same register holds the offset for every partition, and the
-        // IfPos delays decrement it as they run. Re-evaluate it here at the
-        // start of each partition: setting it just once up front would
-        // leave the decremented (wrong) value in place from the second
-        // partition on. Mirrors SQLite's `regStart` init at `window.c:2942`.
-        if let Some(start_offset) = registers.start_offset {
-            let offset_expr = match &window.frame.start {
-                FrameBound::Preceding(expr) | FrameBound::Following(expr) => expr,
-                _ => unreachable!(
-                    "start_offset is only allocated when frame.start is Preceding/Following"
-                ),
-            };
-            emit_frame_offset(
-                program,
-                plan,
-                &t_ctx.resolver,
-                offset_expr,
-                start_offset,
-                window.frame.mode,
-                FrameEdge::Start,
-            )?;
-        }
-        if let Some(end_offset) = registers.end_offset {
-            let offset_expr = match &window.frame.end {
-                FrameBound::Preceding(expr) | FrameBound::Following(expr) => expr,
-                _ => unreachable!(
-                    "end_offset is only allocated when frame.end is Preceding/Following"
-                ),
-            };
-            emit_frame_offset(
-                program,
-                plan,
-                &t_ctx.resolver,
-                offset_expr,
-                end_offset,
-                window.frame.mode,
-                FrameEdge::End,
-            )?;
-        }
-        emit_insert_row_into_buffer(program, &registers, &cursors);
-        // Empty-frame check (window.c:2950-2961): for non-RANGE
-        // frames bounded on both sides by the same kind — `N PRECEDING
-        // AND M PRECEDING` or `N FOLLOWING AND M FOLLOWING` — the frame
-        // is empty for every row whenever the bounds cross (M > N for
-        // PRECEDING pairs, M < N for FOLLOWING pairs). Each row then
-        // emits the result an empty frame gives (an aggregate that never
-        // saw a row — sum → NULL, count → 0; first_value / nth_value yield
-        // NULL because the frame counters stay 0) and the buffer is
-        // cleared. Re-Nulling
-        // `rowid_reg` sends every subsequent row back through this
-        // branch — SQLite gets that re-entry for free because its
-        // first-row test is `rowid == 1` and ResetSorter restarts the
-        // rowids.
-        let same_kind_bounded = window.frame.mode != crate::ast::FrameMode::Range
-            && matches!(
-                (&window.frame.start, &window.frame.end),
-                (FrameBound::Preceding(_), FrameBound::Preceding(_))
-                    | (FrameBound::Following(_), FrameBound::Following(_))
-            );
-        if same_kind_bounded {
-            let start_offset = registers
-                .start_offset
-                .expect("same-kind bounded frames carry a start offset");
-            let end_offset = registers
-                .end_offset
-                .expect("same-kind bounded frames carry an end offset");
-            let label_frame_valid = run(program, NewTarget);
-            program.add_comment(program.offset(), "empty-frame check");
-            // FOLLOWING pair: valid iff end >= start. PRECEDING pair:
-            // valid iff end <= start. Mirrors the Ge/Le pick at
-            // window.c:2951.
-            let valid_when = if matches!(window.frame.start, FrameBound::Following(_)) {
-                Is::GreaterOrEqual
-            } else {
-                Is::LessOrEqual
-            };
-            run(
-                program,
-                JumpIf {
-                    lhs: end_offset.value(),
-                    is: valid_when,
-                    rhs: start_offset.value(),
-                    to: label_frame_valid,
-                },
-            );
-            if window.frame.exclude.is_none() {
-                emit_window_agg_final(program, window, &registers, &minmax, false);
-            }
-            // The row was just inserted, so the empty branch of this
-            // Rewind is unreachable — the label lands on the next
-            // instruction either way.
-            let label_unreachable_empty = run(program, NewTarget);
-            run(
-                program,
-                Position {
-                    cursor: cursors.csr_current.cursor(),
-                    at: Place::First,
-                    if_empty: label_unreachable_empty,
-                },
-            );
-            run(program, PlaceTarget(label_unreachable_empty));
-            emit_return_one_row(program, t_ctx, plan)?;
-            run(program, ClearTempTable(&cursors.csr_current));
-            run(program, EmptyCell(registers.rowid));
-            run(program, Jump(label_step_end));
-            run(program, PlaceTarget(label_frame_valid));
-        }
-        // `N FOLLOWING AND M FOLLOWING`: dropping rows off the start
-        // (AGGINVERSE) must lag adding them (AGGSTEP) by M - N rows,
-        // rather than lag emitting the result (RETURN_ROW) by M. So the
-        // start count is set to the difference of the two offsets
-        // (window.c:2962-2965).
-        if matches!(window.frame.start, FrameBound::Following(_))
-            && window.frame.mode != crate::ast::FrameMode::Range
-        {
-            if let (Some(start_offset), Some(end_offset)) =
-                (registers.start_offset, registers.end_offset)
-            {
-                run(
-                    program,
-                    SubtractFrom {
-                        counter: start_offset,
-                        from: end_offset,
-                    },
-                );
-            }
-        }
-        // Position each frame cursor at the just-inserted first row.
-        // Mirrors `window.c:2967-2971` — `csr_start` is rewound only when
-        // the frame start isn't UNBOUNDED PRECEDING (otherwise the
-        // cursor wasn't allocated and AggInverse is a no-op).
-        let label_unreachable_empty = run(program, NewTarget);
-        if let Some(csr_start) = &cursors.csr_start {
-            run(
-                program,
-                Position {
-                    cursor: csr_start.cursor(),
-                    at: Place::First,
-                    if_empty: label_unreachable_empty,
-                },
-            );
-        }
-        run(
-            program,
-            Position {
-                cursor: cursors.csr_current.cursor(),
-                at: Place::First,
-                if_empty: label_unreachable_empty,
-            },
-        );
-        run(
-            program,
-            Position {
-                cursor: cursors.csr_end.cursor(),
-                at: Place::First,
-                if_empty: label_unreachable_empty,
-            },
-        );
-        run(program, PlaceTarget(label_unreachable_empty));
-        // The first row is not added to the totals here. The flush
-        // subroutine adds it once at the end of the partition (AGGSTEP)
-        // and emits it there (RETURN_ROW).
-        run(program, Jump(label_step_end));
-
-        // --- SUBSEQUENT ROW ---
-        run(program, PlaceTarget(label_subsequent));
-        emit_insert_row_into_buffer(program, &registers, &cursors);
-
-        // Under RANGE / GROUPS, a row with the same ORDER BY values as the
-        // previous one (its peer) is only buffered for now: adding rows to
-        // the totals and emitting results both wait until the next group
-        // begins, and then handle the whole buffered group in one go. With
-        // no ORDER BY the whole partition is a single group, so every row
-        // waits and the end-of-partition flush does the work. Mirrors
-        // SQLite's `windowIfNewPeer` call at window.c:2984-2986 (an
-        // unconditional jump when there's no ORDER BY, window.c:2076).
-        if window.frame.mode != crate::ast::FrameMode::Rows {
-            program.add_comment(
-                program.offset(),
-                "peer of previous row: buffer only, handle at group end",
-            );
-            emit_if_new_peer(
-                program,
-                window,
-                &plan.table_references,
-                registers.new_order_by,
-                registers.source_peer_values,
-                label_step_end,
-                &t_ctx.resolver,
-            )?;
-        }
-
-        // Pick the order to run the three operations in, based on the
-        // frame's bounds — one of SQLite's three `sqlite3WindowCodeStep`
-        // cases (window.c:2987-3037).
-        let is_range = window.frame.mode == crate::ast::FrameMode::Range;
-        let end_is_unbounded = matches!(window.frame.end, FrameBound::UnboundedFollowing);
-        if matches!(window.frame.start, FrameBound::Following(_)) {
-            // Pattern A — the frame starts after the current row (`<expr>
-            // FOLLOWING` start), e.g. `ROWS BETWEEN 1 FOLLOWING AND 3
-            // FOLLOWING` (window.c:2987-3002). Every row is added to the
-            // totals as soon as we reach it (AGGSTEP, no delay). Producing
-            // a row's result waits until we have read M more rows past it
-            // (M = the end offset); dropping rows that have fallen off the
-            // start waits a further N rows (N = the start offset).
-            emit_window_op(program, t_ctx, plan, WindowOp::AggStep, None, None, false)?;
-            if !end_is_unbounded {
-                if is_range {
-                    let label_done = run(program, NewTarget);
-                    let label_loop = run(program, NewTarget);
-                    run(program, PlaceTarget(label_loop));
-                    emit_window_range_test(
-                        program,
-                        plan,
-                        RangeCmp::Ge,
-                        cursors.csr_current.cursor(),
-                        registers
-                            .end_offset
-                            .expect("bounded RANGE end has an offset register"),
-                        FrameEdge::End,
-                        cursors.csr_end.cursor(),
-                        label_done,
-                        &t_ctx.resolver,
-                    )?;
-                    emit_window_op(
-                        program,
-                        t_ctx,
-                        plan,
-                        WindowOp::AggInverse,
-                        registers.start_offset,
-                        None,
-                        false,
-                    )?;
-                    emit_window_op(program, t_ctx, plan, WindowOp::ReturnRow, None, None, false)?;
-                    run(program, Jump(label_loop));
-                    run(program, PlaceTarget(label_done));
-                } else {
-                    emit_window_op(
-                        program,
-                        t_ctx,
-                        plan,
-                        WindowOp::ReturnRow,
-                        registers.end_offset,
-                        None,
-                        false,
-                    )?;
-                    emit_window_op(
-                        program,
-                        t_ctx,
-                        plan,
-                        WindowOp::AggInverse,
-                        registers.start_offset,
-                        None,
-                        false,
-                    )?;
-                }
-            }
-        } else if matches!(window.frame.end, FrameBound::Preceding(_)) {
-            // Pattern B — the frame ends before the current row (`<expr>
-            // PRECEDING` end), e.g. `ROWS BETWEEN UNBOUNDED PRECEDING AND
-            // 2 PRECEDING` (window.c:3004-3009). A row's result can be
-            // produced right away (RETURN_ROW, no delay). Adding rows to
-            // the totals waits M rows (M = the end offset), because the
-            // last row of the frame sits M rows behind the current one.
-            emit_window_op(
-                program,
-                t_ctx,
-                plan,
-                WindowOp::AggStep,
-                registers.end_offset,
-                None,
-                false,
-            )?;
-            // When a RANGE frame has both bounds PRECEDING, drop rows off
-            // the start (AGGINVERSE) before producing the result
-            // (RETURN_ROW). Both cursors already sit behind the current
-            // row; this order stops the start cursor from moving past the
-            // end cursor when the two offsets differ. SQLite's `bRPS` at
-            // window.c:3005.
-            let inverse_before_return =
-                is_range && matches!(window.frame.start, FrameBound::Preceding(_));
-            if inverse_before_return {
-                emit_window_op(
-                    program,
-                    t_ctx,
-                    plan,
-                    WindowOp::AggInverse,
-                    registers.start_offset,
-                    None,
-                    false,
-                )?;
-            }
-            emit_window_op(program, t_ctx, plan, WindowOp::ReturnRow, None, None, false)?;
-            if !inverse_before_return {
-                emit_window_op(
-                    program,
-                    t_ctx,
-                    plan,
-                    WindowOp::AggInverse,
-                    registers.start_offset,
-                    None,
-                    false,
-                )?;
-            }
-        } else {
-            // Pattern C — everything else (window.c:3010-3037).
-            emit_window_op(program, t_ctx, plan, WindowOp::AggStep, None, None, false)?;
-            if !end_is_unbounded {
-                let range_loop = (is_range && registers.end_offset.is_some()).then(|| {
-                    let label = run(program, NewTarget);
-                    run(program, PlaceTarget(label));
-                    label
+        cx.run(Block::new(|cx, label_step_end| -> Result<()> {
+            cx.run(Block::new(|cx, label_subsequent| -> Result<()> {
+                cx.run(JumpWhenFilled {
+                    cell: registers.rowid,
+                    to: label_subsequent,
                 });
-                let range_done = range_loop.map(|_| run(program, NewTarget));
-                if let Some(label_done) = range_done {
-                    emit_window_range_test(
-                        program,
+
+                // --- FIRST ROW OF PARTITION ---
+                if let (Some(new_ob), Some(source_peer_values)) =
+                    (registers.new_order_by, registers.source_peer_values)
+                {
+                    // Seed the source-row peer reference and every per-cursor
+                    // peer reference with the first row's ORDER BY values.
+                    // Mirrors SQLite's init at `window.c:2972-2976` (regNewPeer
+                    // → regPeer → s.start.reg / current.reg / end.reg).
+                    cx.comment("initialize peer-reference registers for new partition");
+                    cx.run(KeepKey {
+                        previous: source_peer_values,
+                        current: new_ob,
+                    });
+                    for cursor_peer_values in registers.cursor_peer_values.allocated() {
+                        cx.run(KeepKey {
+                            previous: cursor_peer_values,
+                            current: source_peer_values.values(),
+                        });
+                    }
+                }
+                cx.comment("reset accumulator registers");
+                cx.run(ClearAccumulators(registers.accumulators));
+                // Reset every min/max index and its insertion sequence at a partition
+                // boundary. Mirrors windowInitAccum (window.c:2000-2009).
+                for extremes in minmax.iter().flatten() {
+                    cx.run(ResetFrameExtremes(*extremes));
+                }
+                // Zero the frame-index counters for the new partition. Mirrors
+                // `windowInitAccum`'s regApp reset (window.c:2010-2013).
+                if let Some(frame_counters) = registers.frame_counters {
+                    cx.run(SetCount {
+                        counter: frame_counters.left,
+                        to: 0,
+                    });
+                    cx.run(SetCount {
+                        counter: frame_counters.entered,
+                        to: 0,
+                    });
+                }
+                // The same register holds the offset for every partition, and the
+                // IfPos delays decrement it as they run. Re-evaluate it here at the
+                // start of each partition: setting it just once up front would
+                // leave the decremented (wrong) value in place from the second
+                // partition on. Mirrors SQLite's `regStart` init at `window.c:2942`.
+                if let Some(start_offset) = registers.start_offset {
+                    let offset_expr = match &window.frame.start {
+                        FrameBound::Preceding(expr) | FrameBound::Following(expr) => expr,
+                        _ => unreachable!(
+                            "start_offset is only allocated when frame.start is Preceding/Following"
+                        ),
+                    };
+                    emit_frame_offset(
+                        cx,
                         plan,
-                        RangeCmp::Ge,
-                        cursors.csr_current.cursor(),
-                        registers.end_offset.expect("checked above"),
-                        FrameEdge::End,
-                        cursors.csr_end.cursor(),
-                        label_done,
                         &t_ctx.resolver,
+                        offset_expr,
+                        start_offset,
+                        window.frame.mode,
+                        FrameEdge::Start,
                     )?;
                 }
-                // A `<expr> FOLLOWING` end delays both producing the
-                // result (RETURN_ROW) and dropping rows off the start
-                // (AGGINVERSE) by M rows. The per-op delays inside
-                // `emit_window_op` hold back one op at a time; this one
-                // skips both together. SQLite emits it inline at
-                // window.c:3028-3034.
-                let label_skip_pair =
-                    (!is_range)
-                        .then_some(registers.end_offset)
-                        .flatten()
-                        .map(|end_offset| {
-                            let label = run(program, NewTarget);
-                            run(
-                                program,
-                                SkipOffsetRow {
-                                    offset: end_offset,
-                                    to: label,
-                                },
-                            );
-                            label
+                if let Some(end_offset) = registers.end_offset {
+                    let offset_expr = match &window.frame.end {
+                        FrameBound::Preceding(expr) | FrameBound::Following(expr) => expr,
+                        _ => unreachable!(
+                            "end_offset is only allocated when frame.end is Preceding/Following"
+                        ),
+                    };
+                    emit_frame_offset(
+                        cx,
+                        plan,
+                        &t_ctx.resolver,
+                        offset_expr,
+                        end_offset,
+                        window.frame.mode,
+                        FrameEdge::End,
+                    )?;
+                }
+                emit_insert_row_into_buffer(cx, &registers, &cursors);
+                // Empty-frame check (window.c:2950-2961): for non-RANGE
+                // frames bounded on both sides by the same kind — `N PRECEDING
+                // AND M PRECEDING` or `N FOLLOWING AND M FOLLOWING` — the frame
+                // is empty for every row whenever the bounds cross (M > N for
+                // PRECEDING pairs, M < N for FOLLOWING pairs). Each row then
+                // emits the result an empty frame gives (an aggregate that never
+                // saw a row — sum → NULL, count → 0; first_value / nth_value yield
+                // NULL because the frame counters stay 0) and the buffer is
+                // cleared. Re-Nulling
+                // `rowid_reg` sends every subsequent row back through this
+                // branch — SQLite gets that re-entry for free because its
+                // first-row test is `rowid == 1` and ResetSorter restarts the
+                // rowids.
+                let same_kind_bounded = window.frame.mode != crate::ast::FrameMode::Range
+                    && matches!(
+                        (&window.frame.start, &window.frame.end),
+                        (FrameBound::Preceding(_), FrameBound::Preceding(_))
+                            | (FrameBound::Following(_), FrameBound::Following(_))
+                    );
+                if same_kind_bounded {
+                    let start_offset = registers
+                        .start_offset
+                        .expect("same-kind bounded frames carry a start offset");
+                    let end_offset = registers
+                        .end_offset
+                        .expect("same-kind bounded frames carry an end offset");
+                    cx.run(Block::new(|cx, label_frame_valid| -> Result<()> {
+                        cx.comment("empty-frame check");
+                        // FOLLOWING pair: valid iff end >= start. PRECEDING pair:
+                        // valid iff end <= start. Mirrors the Ge/Le pick at
+                        // window.c:2951.
+                        let valid_when = if matches!(window.frame.start, FrameBound::Following(_)) {
+                            Is::GreaterOrEqual
+                        } else {
+                            Is::LessOrEqual
+                        };
+                        cx.run(JumpIf {
+                            lhs: end_offset.value(),
+                            is: valid_when,
+                            rhs: start_offset.value(),
+                            to: label_frame_valid,
                         });
-                emit_window_op(program, t_ctx, plan, WindowOp::ReturnRow, None, None, false)?;
-                // AGGINVERSE does nothing for an UNBOUNDED PRECEDING start
-                // — no row ever leaves the frame, so `emit_window_op`
-                // early-returns (window.c:2252-2257). For an `N PRECEDING`
-                // start it holds off until the frame has grown to N+1 rows,
-                // then drops one row for each new row that joins
-                // (window.c:3032-3033).
+                        if window.frame.exclude.is_none() {
+                            emit_window_agg_final(cx, window, &registers, &minmax, false);
+                        }
+                        // The row was just inserted, so the empty branch of this
+                        // Rewind is unreachable — the label lands on the next
+                        // instruction either way.
+                        cx.run(Block::new(|cx, label_unreachable_empty| {
+                            cx.run(Position {
+                                cursor: cursors.csr_current.cursor(),
+                                at: Place::First,
+                                if_empty: label_unreachable_empty,
+                            });
+                        }));
+                        emit_return_one_row(cx, t_ctx, plan)?;
+                        cx.run(ClearTempTable(&cursors.csr_current));
+                        cx.run(EmptyCell(registers.rowid));
+                        cx.run(Jump(label_step_end));
+                        Ok(())
+                    }))?;
+                }
+                // `N FOLLOWING AND M FOLLOWING`: dropping rows off the start
+                // (AGGINVERSE) must lag adding them (AGGSTEP) by M - N rows,
+                // rather than lag emitting the result (RETURN_ROW) by M. So the
+                // start count is set to the difference of the two offsets
+                // (window.c:2962-2965).
+                if matches!(window.frame.start, FrameBound::Following(_))
+                    && window.frame.mode != crate::ast::FrameMode::Range
+                {
+                    if let (Some(start_offset), Some(end_offset)) =
+                        (registers.start_offset, registers.end_offset)
+                    {
+                        cx.run(SubtractFrom {
+                            counter: start_offset,
+                            from: end_offset,
+                        });
+                    }
+                }
+                // Position each frame cursor at the just-inserted first row.
+                // Mirrors `window.c:2967-2971` — `csr_start` is rewound only when
+                // the frame start isn't UNBOUNDED PRECEDING (otherwise the
+                // cursor wasn't allocated and AggInverse is a no-op).
+                cx.run(Block::new(|cx, label_unreachable_empty| {
+                    if let Some(csr_start) = &cursors.csr_start {
+                        cx.run(Position {
+                            cursor: csr_start.cursor(),
+                            at: Place::First,
+                            if_empty: label_unreachable_empty,
+                        });
+                    }
+                    cx.run(Position {
+                        cursor: cursors.csr_current.cursor(),
+                        at: Place::First,
+                        if_empty: label_unreachable_empty,
+                    });
+                    cx.run(Position {
+                        cursor: cursors.csr_end.cursor(),
+                        at: Place::First,
+                        if_empty: label_unreachable_empty,
+                    });
+                }));
+                // The first row is not added to the totals here. The flush
+                // subroutine adds it once at the end of the partition (AGGSTEP)
+                // and emits it there (RETURN_ROW).
+                cx.run(Jump(label_step_end));
+                Ok(())
+            }))?;
+
+            // --- SUBSEQUENT ROW ---
+            emit_insert_row_into_buffer(cx, &registers, &cursors);
+
+            // Under RANGE / GROUPS, a row with the same ORDER BY values as the
+            // previous one (its peer) is only buffered for now: adding rows to
+            // the totals and emitting results both wait until the next group
+            // begins, and then handle the whole buffered group in one go. With
+            // no ORDER BY the whole partition is a single group, so every row
+            // waits and the end-of-partition flush does the work. Mirrors
+            // SQLite's `windowIfNewPeer` call at window.c:2984-2986 (an
+            // unconditional jump when there's no ORDER BY, window.c:2076).
+            if window.frame.mode != crate::ast::FrameMode::Rows {
+                cx.comment("peer of previous row: buffer only, handle at group end");
+                emit_if_new_peer(
+                    cx,
+                    window,
+                    &plan.table_references,
+                    registers.new_order_by,
+                    registers.source_peer_values,
+                    label_step_end,
+                    &t_ctx.resolver,
+                )?;
+            }
+
+            // Pick the order to run the three operations in, based on the
+            // frame's bounds — one of SQLite's three `sqlite3WindowCodeStep`
+            // cases (window.c:2987-3037).
+            let is_range = window.frame.mode == crate::ast::FrameMode::Range;
+            let end_is_unbounded = matches!(window.frame.end, FrameBound::UnboundedFollowing);
+            if matches!(window.frame.start, FrameBound::Following(_)) {
+                // Pattern A — the frame starts after the current row (`<expr>
+                // FOLLOWING` start), e.g. `ROWS BETWEEN 1 FOLLOWING AND 3
+                // FOLLOWING` (window.c:2987-3002). Every row is added to the
+                // totals as soon as we reach it (AGGSTEP, no delay). Producing
+                // a row's result waits until we have read M more rows past it
+                // (M = the end offset); dropping rows that have fallen off the
+                // start waits a further N rows (N = the start offset).
+                emit_window_op(cx, t_ctx, plan, WindowOp::AggStep, None, None, false)?;
+                if !end_is_unbounded {
+                    if is_range {
+                        cx.run(Block::new(|cx, label_done| {
+                            cx.run(Repeat::new(|cx, label_loop| -> Result<()> {
+                                emit_window_range_test(
+                                    cx,
+                                    plan,
+                                    RangeCmp::Ge,
+                                    cursors.csr_current.cursor(),
+                                    registers
+                                        .end_offset
+                                        .expect("bounded RANGE end has an offset register"),
+                                    FrameEdge::End,
+                                    cursors.csr_end.cursor(),
+                                    label_done,
+                                    &t_ctx.resolver,
+                                )?;
+                                emit_window_op(
+                                    cx,
+                                    t_ctx,
+                                    plan,
+                                    WindowOp::AggInverse,
+                                    registers.start_offset,
+                                    None,
+                                    false,
+                                )?;
+                                emit_window_op(
+                                    cx,
+                                    t_ctx,
+                                    plan,
+                                    WindowOp::ReturnRow,
+                                    None,
+                                    None,
+                                    false,
+                                )?;
+                                cx.run(Jump(label_loop));
+                                Ok(())
+                            }))
+                        }))?;
+                    } else {
+                        emit_window_op(
+                            cx,
+                            t_ctx,
+                            plan,
+                            WindowOp::ReturnRow,
+                            registers.end_offset,
+                            None,
+                            false,
+                        )?;
+                        emit_window_op(
+                            cx,
+                            t_ctx,
+                            plan,
+                            WindowOp::AggInverse,
+                            registers.start_offset,
+                            None,
+                            false,
+                        )?;
+                    }
+                }
+            } else if matches!(window.frame.end, FrameBound::Preceding(_)) {
+                // Pattern B — the frame ends before the current row (`<expr>
+                // PRECEDING` end), e.g. `ROWS BETWEEN UNBOUNDED PRECEDING AND
+                // 2 PRECEDING` (window.c:3004-3009). A row's result can be
+                // produced right away (RETURN_ROW, no delay). Adding rows to
+                // the totals waits M rows (M = the end offset), because the
+                // last row of the frame sits M rows behind the current one.
                 emit_window_op(
-                    program,
+                    cx,
                     t_ctx,
                     plan,
-                    WindowOp::AggInverse,
-                    registers.start_offset,
+                    WindowOp::AggStep,
+                    registers.end_offset,
                     None,
                     false,
                 )?;
-                if let Some(range_loop) = range_loop {
-                    run(program, Jump(range_loop));
-                    run(
-                        program,
-                        PlaceTarget(range_done.expect("range loop and done labels are paired")),
-                    );
+                // When a RANGE frame has both bounds PRECEDING, drop rows off
+                // the start (AGGINVERSE) before producing the result
+                // (RETURN_ROW). Both cursors already sit behind the current
+                // row; this order stops the start cursor from moving past the
+                // end cursor when the two offsets differ. SQLite's `bRPS` at
+                // window.c:3005.
+                let inverse_before_return =
+                    is_range && matches!(window.frame.start, FrameBound::Preceding(_));
+                if inverse_before_return {
+                    emit_window_op(
+                        cx,
+                        t_ctx,
+                        plan,
+                        WindowOp::AggInverse,
+                        registers.start_offset,
+                        None,
+                        false,
+                    )?;
                 }
-                if let Some(label) = label_skip_pair {
-                    run(program, PlaceTarget(label));
+                emit_window_op(cx, t_ctx, plan, WindowOp::ReturnRow, None, None, false)?;
+                if !inverse_before_return {
+                    emit_window_op(
+                        cx,
+                        t_ctx,
+                        plan,
+                        WindowOp::AggInverse,
+                        registers.start_offset,
+                        None,
+                        false,
+                    )?;
+                }
+            } else {
+                // Pattern C — everything else (window.c:3010-3037).
+                emit_window_op(cx, t_ctx, plan, WindowOp::AggStep, None, None, false)?;
+                if !end_is_unbounded {
+                    let return_and_inverse = |cx: &mut Scope<'_>,
+                                              t_ctx: &mut TranslateCtx<'_>|
+                     -> Result<()> {
+                        emit_window_op(cx, t_ctx, plan, WindowOp::ReturnRow, None, None, false)?;
+                        // AGGINVERSE does nothing for an UNBOUNDED PRECEDING start
+                        // — no row ever leaves the frame, so `emit_window_op`
+                        // early-returns (window.c:2252-2257). For an `N PRECEDING`
+                        // start it holds off until the frame has grown to N+1 rows,
+                        // then drops one row for each new row that joins
+                        // (window.c:3032-3033).
+                        emit_window_op(
+                            cx,
+                            t_ctx,
+                            plan,
+                            WindowOp::AggInverse,
+                            registers.start_offset,
+                            None,
+                            false,
+                        )
+                    };
+                    match registers.end_offset {
+                        Some(end_offset) if is_range => {
+                            cx.run(Block::new(|cx, label_done| {
+                                cx.run(Repeat::new(|cx, label_loop| -> Result<()> {
+                                    emit_window_range_test(
+                                        cx,
+                                        plan,
+                                        RangeCmp::Ge,
+                                        cursors.csr_current.cursor(),
+                                        end_offset,
+                                        FrameEdge::End,
+                                        cursors.csr_end.cursor(),
+                                        label_done,
+                                        &t_ctx.resolver,
+                                    )?;
+                                    return_and_inverse(cx, t_ctx)?;
+                                    cx.run(Jump(label_loop));
+                                    Ok(())
+                                }))
+                            }))?;
+                        }
+                        // A `<expr> FOLLOWING` end delays both producing the
+                        // result (RETURN_ROW) and dropping rows off the start
+                        // (AGGINVERSE) by M rows. The per-op delays inside
+                        // `emit_window_op` hold back one op at a time; this one
+                        // skips both together. SQLite emits it inline at
+                        // window.c:3028-3034.
+                        Some(end_offset) => {
+                            cx.run(Block::new(|cx, label_skip_pair| {
+                                cx.run(SkipOffsetRow {
+                                    offset: end_offset,
+                                    to: label_skip_pair,
+                                });
+                                return_and_inverse(cx, t_ctx)
+                            }))?;
+                        }
+                        None => return_and_inverse(cx, t_ctx)?,
+                    }
                 }
             }
-        }
-
-        run(program, PlaceTarget(label_step_end));
-
-        Ok(())
+            Ok(())
+        }))
     }
 }
 
@@ -1832,7 +1777,7 @@ impl EmitWindow {
 /// an unconditional jump. Mirrors SQLite's `windowIfNewPeer`
 /// (window.c:2057-2078).
 fn emit_if_new_peer(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     window: &Window,
     table_references: &TableReferences,
     new: Option<Vals>,
@@ -1841,33 +1786,28 @@ fn emit_if_new_peer(
     resolver: &Resolver,
 ) -> Result<()> {
     if window.order_by.is_empty() {
-        run(program, Jump(target_if_peer));
+        cx.run(Jump(target_if_peer));
         return Ok(());
     }
     let new = new.expect("new_order_by must exist when ORDER BY is present");
     let old = old.expect("peer reference key must exist when ORDER BY is present");
-    let label_new_peer = run(program, NewTarget);
-    // The comparison only asks whether the keys are equal, so the order of
-    // its operands doesn't change the semantics.
-    run(
-        program,
-        BranchOnKeys {
+    let columns = build_order_by_key_info(window, table_references, resolver)?;
+    cx.run(Block::new(|cx, label_new_peer| {
+        // The comparison only asks whether the keys are equal, so the order of
+        // its operands doesn't change the semantics.
+        cx.run(BranchOnKeys {
             a: new,
             b: old.values(),
-            columns: build_order_by_key_info(window, table_references, resolver)?,
+            columns,
             operands: KeyOperands::LowerRegisterFirst,
             same: target_if_peer,
             different: label_new_peer,
-        },
-    );
-    run(program, PlaceTarget(label_new_peer));
-    run(
-        program,
-        KeepKey {
-            previous: old,
-            current: new,
-        },
-    );
+        });
+    }));
+    cx.run(KeepKey {
+        previous: old,
+        current: new,
+    });
     Ok(())
 }
 
@@ -1917,7 +1857,7 @@ fn collect_expressions_referencing_subquery<'a>(
 }
 
 fn emit_flush_buffer_if_new_partition(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     labels: &WindowLabels,
     registers: &WindowRegisters,
     window: &Window,
@@ -1925,9 +1865,6 @@ fn emit_flush_buffer_if_new_partition(
     resolver: &Resolver,
 ) -> Result<()> {
     if let Some(partition) = registers.partition {
-        let same_partition = run(program, NewTarget);
-        let new_partition = run(program, NewTarget);
-
         // Compare the first `deduplicated_partition_by_len` source columns with the saved
         // partition keys. If they differ, this row starts a new partition and we flush the buffer.
         let partition_by_len = window
@@ -1935,10 +1872,6 @@ fn emit_flush_buffer_if_new_partition(
             .expect("deduplicated_partition_by_len must exist");
         let source_key = registers.source_row.first(partition_by_len);
 
-        program.add_comment(
-            program.offset(),
-            "compare partition keys to detect new partition",
-        );
         let compare_key_info = (0..partition_by_len)
             .map(|i| {
                 // After rewriting, partition_by entries are Expr::Column references to the
@@ -1958,71 +1891,56 @@ fn emit_flush_buffer_if_new_partition(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        run(
-            program,
-            BranchOnKeys {
-                a: source_key,
-                b: partition.values(),
-                columns: compare_key_info,
-                operands: KeyOperands::AsGiven,
-                same: same_partition,
-                different: new_partition,
-            },
-        );
-
-        run(program, PlaceTarget(new_partition));
-        program.add_comment(program.offset(), "detected new partition");
-        run(program, Call(labels.flush_buffer));
-        // Empty the rowid to signal the start of processing a new partition.
-        run(program, EmptyCell(registers.rowid));
-        run(
-            program,
-            KeepKey {
+        cx.run(Block::new(|cx, same_partition| {
+            cx.run(Block::new(|cx, new_partition| {
+                cx.comment("compare partition keys to detect new partition");
+                cx.run(BranchOnKeys {
+                    a: source_key,
+                    b: partition.values(),
+                    columns: compare_key_info,
+                    operands: KeyOperands::AsGiven,
+                    same: same_partition,
+                    different: new_partition,
+                });
+            }));
+            cx.comment("detected new partition");
+            cx.run(Call(labels.flush_buffer));
+            // Empty the rowid to signal the start of processing a new partition.
+            cx.run(EmptyCell(registers.rowid));
+            cx.run(KeepKey {
                 previous: partition,
                 current: source_key,
-            },
-        );
-
-        run(program, PlaceTarget(same_partition));
+            });
+        }));
     }
 
     Ok(())
 }
 
-fn emit_load_order_by_columns(
-    program: &mut ProgramBuilder,
-    window: &Window,
-    registers: &WindowRegisters,
-) {
+fn emit_load_order_by_columns(cx: &mut Scope, window: &Window, registers: &WindowRegisters) {
     if let Some(new_order_by) = registers.new_order_by {
         // Source columns are deduplicated and may appear in a different order than
         // the ORDER BY terms. Therefore, we must restore the original ORDER BY layout
         // here by copying the values into an array of registers.
         for (i, column) in order_by_buffer_columns(window).into_iter().enumerate() {
-            run(
-                program,
-                CopyVal {
-                    from: registers.source_row.at(column),
-                    into: new_order_by.at(i),
-                },
-            );
+            cx.run(CopyVal {
+                from: registers.source_row.at(column),
+                into: new_order_by.at(i),
+            });
         }
     }
 }
 
 fn emit_insert_row_into_buffer(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     registers: &WindowRegisters,
     cursors: &WindowCursors,
 ) {
-    run(
-        program,
-        AppendRow {
-            table: &cursors.csr_write,
-            row: registers.source_row,
-            rowid: registers.rowid,
-        },
-    );
+    cx.run(AppendRow {
+        table: &cursors.csr_write,
+        row: registers.source_row,
+        rowid: registers.rowid,
+    });
 }
 
 /// The three operations that move the frame forward, one step at a time.
@@ -2136,7 +2054,7 @@ fn window_expr_gt_zero(expr: &Expr) -> bool {
 /// — by looking up a specific row — inside `emit_return_one_row`. Mirrors
 /// SQLite's `windowAggFinal(p, 0)` (window.c:1777-1808).
 fn emit_window_agg_final(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     window: &Window,
     registers: &WindowRegisters,
     minmax: &[Option<FrameExtremes>],
@@ -2158,27 +2076,21 @@ fn emit_window_agg_final(
         let into = registers.results.at(i);
         if let Some(extremes) = minmax[i] {
             debug_assert!(!finalize, "EXCLUDE frames do not use min/max indexes");
-            run(program, ReadFrameExtreme { extremes, into });
+            cx.run(ReadFrameExtreme { extremes, into });
             continue;
         }
         if finalize {
-            run(
-                program,
-                TakeAccumulatorResult {
-                    func: func.func.clone(),
-                    accumulator,
-                    into,
-                },
-            );
+            cx.run(TakeAccumulatorResult {
+                func: func.func.clone(),
+                accumulator,
+                into,
+            });
         } else {
-            run(
-                program,
-                AccumulatorValue {
-                    func: func.func.clone(),
-                    accumulator,
-                    into,
-                },
-            );
+            cx.run(AccumulatorValue {
+                func: func.func.clone(),
+                accumulator,
+                into,
+            });
         }
     }
 }
@@ -2192,7 +2104,7 @@ fn emit_window_agg_final(
 /// step for aggregates that don't have one, such as min / max and
 /// group_concat.
 fn emit_window_full_scan(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
@@ -2219,7 +2131,7 @@ fn emit_window_full_scan(
         .expect("EXCLUDE frame requires a full-scan cursor")
         .cursor();
 
-    let current_rowid = run(program, RowidOfCursor(csr_current));
+    let current_rowid = cx.run(RowidOfCursor(csr_current));
 
     let compare_peers = matches!(
         exclude,
@@ -2227,108 +2139,85 @@ fn emit_window_full_scan(
     );
     let order_by_len = window.order_by.len();
     let current_peer = (compare_peers && order_by_len > 0).then(|| {
-        run(
-            program,
-            ReadColumns {
-                cursor: csr_current,
-                columns: &order_by_buffer_columns(window),
-            },
-        )
+        cx.run(ReadColumns {
+            cursor: csr_current,
+            columns: &order_by_buffer_columns(window),
+        })
     });
 
-    run(program, ClearAccumulators(registers.accumulators));
+    cx.run(ClearAccumulators(registers.accumulators));
 
-    let label_break = run(program, NewTarget);
-    let label_loop = run(program, NewTarget);
-    let label_next = run(program, NewTarget);
-    let label_step = run(program, NewTarget);
-    run(
-        program,
-        SeekFrom {
+    cx.run(Block::new(|cx, label_break| -> Result<()> {
+        cx.run(SeekFrom {
             cursor: scan_cursor,
             rowid: frame_first_rowid.value(),
             if_none: label_break,
-        },
-    );
-    run(program, PlaceTarget(label_loop));
-    let scan_rowid = run(program, RowidOfCursor(scan_cursor));
-    run(
-        program,
-        JumpIf {
-            lhs: scan_rowid,
-            is: Is::Greater,
-            rhs: frame_last_rowid.value(),
-            to: label_break,
-        },
-    );
+        });
+        cx.run(Repeat::new(|cx, label_loop| -> Result<()> {
+            let scan_rowid = cx.run(RowidOfCursor(scan_cursor));
+            cx.run(JumpIf {
+                lhs: scan_rowid,
+                is: Is::Greater,
+                rhs: frame_last_rowid.value(),
+                to: label_break,
+            });
 
-    match exclude {
-        crate::ast::FrameExclude::NoOthers => {}
-        crate::ast::FrameExclude::CurrentRow => {
-            run(
-                program,
-                JumpIf {
-                    lhs: current_rowid,
-                    is: Is::Equal,
-                    rhs: scan_rowid,
-                    to: label_next,
-                },
-            );
-        }
-        crate::ast::FrameExclude::Group | crate::ast::FrameExclude::Ties => {
-            if matches!(exclude, crate::ast::FrameExclude::Ties) {
-                run(
-                    program,
-                    JumpIf {
-                        lhs: current_rowid,
-                        is: Is::Equal,
-                        rhs: scan_rowid,
-                        to: label_step,
-                    },
-                );
-            }
-            if order_by_len == 0 {
-                run(program, Jump(label_next));
-            } else {
-                let current_peer = current_peer.expect("read above");
-                let scan_peer = run(
-                    program,
-                    ReadColumns {
-                        cursor: scan_cursor,
-                        columns: &order_by_buffer_columns(window),
-                    },
-                );
-                run(
-                    program,
-                    BranchOnKeys {
-                        a: current_peer,
-                        b: scan_peer,
-                        columns: build_order_by_key_info(
-                            window,
-                            &plan.table_references,
-                            &t_ctx.resolver,
-                        )?,
-                        operands: KeyOperands::LowerRegisterFirst,
-                        same: label_next,
-                        different: label_step,
-                    },
-                );
-            }
-        }
-    }
-
-    run(program, PlaceTarget(label_step));
-    emit_function_step(program, t_ctx, plan, scan_cursor)?;
-    run(program, PlaceTarget(label_next));
-    run(
-        program,
-        Advance {
-            cursor: scan_cursor,
-            has_row: label_loop,
-        },
-    );
-    run(program, PlaceTarget(label_break));
-    emit_window_agg_final(program, window, &registers, &minmax, true);
+            cx.run(Block::new(|cx, label_next| -> Result<()> {
+                cx.run(Block::new(|cx, label_step| -> Result<()> {
+                    match exclude {
+                        crate::ast::FrameExclude::NoOthers => {}
+                        crate::ast::FrameExclude::CurrentRow => {
+                            cx.run(JumpIf {
+                                lhs: current_rowid,
+                                is: Is::Equal,
+                                rhs: scan_rowid,
+                                to: label_next,
+                            });
+                        }
+                        crate::ast::FrameExclude::Group | crate::ast::FrameExclude::Ties => {
+                            if matches!(exclude, crate::ast::FrameExclude::Ties) {
+                                cx.run(JumpIf {
+                                    lhs: current_rowid,
+                                    is: Is::Equal,
+                                    rhs: scan_rowid,
+                                    to: label_step,
+                                });
+                            }
+                            if order_by_len == 0 {
+                                cx.run(Jump(label_next));
+                            } else {
+                                let current_peer = current_peer.expect("read above");
+                                let scan_peer = cx.run(ReadColumns {
+                                    cursor: scan_cursor,
+                                    columns: &order_by_buffer_columns(window),
+                                });
+                                cx.run(BranchOnKeys {
+                                    a: current_peer,
+                                    b: scan_peer,
+                                    columns: build_order_by_key_info(
+                                        window,
+                                        &plan.table_references,
+                                        &t_ctx.resolver,
+                                    )?,
+                                    operands: KeyOperands::LowerRegisterFirst,
+                                    same: label_next,
+                                    different: label_step,
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                }))?;
+                emit_function_step(cx, t_ctx, plan, scan_cursor)
+            }))?;
+            cx.run(Advance {
+                cursor: scan_cursor,
+                has_row: label_loop,
+            });
+            Ok(())
+        }))
+    }))?;
+    emit_window_agg_final(cx, window, &registers, &minmax, true);
     Ok(())
 }
 
@@ -2342,7 +2231,7 @@ fn emit_window_full_scan(
 /// FIRST/LAST is handled first. Mirrors SQLite's `windowCodeRangeTest`.
 #[allow(clippy::too_many_arguments)]
 fn emit_window_range_test(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     plan: &SelectPlan,
     op: RangeCmp,
     csr1: OpenCursor,
@@ -2356,22 +2245,19 @@ fn emit_window_range_test(
     let [(order_expr, sort_order, nulls_order)] = window.order_by.as_slice() else {
         unreachable!("RANGE offsets require exactly one ORDER BY expression");
     };
-    run(
-        program,
-        JumpIfInRange {
-            test: op,
-            left: csr1,
-            offset,
-            offset_expr: frame_offset_expr(&window.frame, offset_bound),
-            right: csr2,
-            order_expr,
-            sort_order: *sort_order,
-            nulls_order: *nulls_order,
-            tables: &plan.table_references,
-            resolver,
-            to,
-        },
-    )
+    cx.run(JumpIfInRange {
+        test: op,
+        left: csr1,
+        offset,
+        offset_expr: frame_offset_expr(&window.frame, offset_bound),
+        right: csr2,
+        order_expr,
+        sort_order: *sort_order,
+        nulls_order: *nulls_order,
+        tables: &plan.table_references,
+        resolver,
+        to,
+    })
 }
 
 /// Fails unless a RANGE frame ordered by `order_expr` may have the offset
@@ -2543,7 +2429,7 @@ fn frame_offset_expr(frame: &crate::translate::plan::Frame, bound: FrameEdge) ->
 /// (AGGSTEP adds every row in it, RETURN_ROW emits every row in it, all
 /// sharing the same totals); under ROWS one call handles exactly one row.
 fn emit_window_op(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
     op: WindowOp,
@@ -2578,7 +2464,6 @@ fn emit_window_op(
         return Ok(());
     }
 
-    let label_done = run(program, NewTarget);
     // Cursor + per-cursor peer reference register for each op. Mirrors
     // SQLite's switch at `window.c:2315-2344` plus the reg pickup at
     // `window.c:2317-2336`.
@@ -2600,80 +2485,6 @@ fn emit_window_op(
         ),
     };
 
-    // ROWS/GROUPS offsets use a countdown. RANGE offsets instead compare
-    // ORDER BY values and loop back after each peer group until the cursor
-    // reaches the value boundary.
-    let range_loop_start = if let Some(offset) = countdown {
-        if frame_mode == crate::ast::FrameMode::Range {
-            let label = run(program, NewTarget);
-            run(program, PlaceTarget(label));
-            match op {
-                WindowOp::AggInverse => {
-                    if matches!(window.frame.start, FrameBound::Following(_)) {
-                        emit_window_range_test(
-                            program,
-                            plan,
-                            RangeCmp::Le,
-                            cursors.csr_current.cursor(),
-                            offset,
-                            FrameEdge::Start,
-                            cursor_for_op.cursor(),
-                            label_done,
-                            &t_ctx.resolver,
-                        )?;
-                    } else {
-                        emit_window_range_test(
-                            program,
-                            plan,
-                            RangeCmp::Ge,
-                            cursor_for_op.cursor(),
-                            offset,
-                            FrameEdge::Start,
-                            cursors.csr_current.cursor(),
-                            label_done,
-                            &t_ctx.resolver,
-                        )?;
-                    }
-                }
-                WindowOp::AggStep => emit_window_range_test(
-                    program,
-                    plan,
-                    RangeCmp::Gt,
-                    cursor_for_op.cursor(),
-                    offset,
-                    FrameEdge::End,
-                    cursors.csr_current.cursor(),
-                    label_done,
-                    &t_ctx.resolver,
-                )?,
-                WindowOp::ReturnRow => {
-                    unreachable!("RANGE offsets never gate RETURN_ROW directly")
-                }
-            }
-            Some(label)
-        } else {
-            run(
-                program,
-                SkipOffsetRow {
-                    offset,
-                    to: label_done,
-                },
-            );
-            None
-        }
-    } else {
-        None
-    };
-
-    // RETURN_ROW finalizes accumulators before emitting (SQLite's
-    // windowAggFinal at window.c:2284).
-    if matches!(op, WindowOp::ReturnRow) && window.frame.exclude.is_none() {
-        emit_window_agg_final(program, window, &registers, &minmax, false);
-    }
-
-    let label_continue = run(program, NewTarget);
-    run(program, PlaceTarget(label_continue));
-
     // For same-kind RANGE offsets, keep the frame-start cursor at or before
     // the frame-end cursor. While the source is still producing rows, also
     // keep csr_end at or before the newest buffered row. During flush SQLite
@@ -2685,148 +2496,210 @@ fn emit_window_op(
             (FrameBound::Preceding(_), FrameBound::Preceding(_))
                 | (FrameBound::Following(_), FrameBound::Following(_))
         );
-    if same_kind_range_offsets {
-        match op {
-            WindowOp::AggInverse => {
-                let start_rowid = run(program, RowidOfCursor(cursor_for_op.cursor()));
-                let end_rowid = run(program, RowidOfCursor(cursors.csr_end.cursor()));
-                run(
-                    program,
-                    JumpIf {
-                        lhs: start_rowid,
-                        is: Is::GreaterOrEqual,
-                        rhs: end_rowid,
-                        to: label_done,
-                    },
-                );
-            }
-            WindowOp::AggStep if !in_flush => {
-                let end_rowid = run(program, RowidOfCursor(cursor_for_op.cursor()));
-                run(
-                    program,
-                    JumpIf {
-                        lhs: end_rowid,
-                        is: Is::GreaterOrEqual,
-                        rhs: registers.rowid.value(),
-                        to: label_done,
-                    },
-                );
-            }
-            WindowOp::AggStep | WindowOp::ReturnRow => {}
-        }
-    }
 
-    match op {
-        WindowOp::AggStep => {
-            if let Some(frame_last_rowid) = registers.frame_last_rowid {
-                assert!(
-                    registers.frame_first_rowid.is_some(),
-                    "EXCLUDE frame rowid trackers must be allocated as a pair"
-                );
-                run(program, CountOne(frame_last_rowid));
-            } else {
-                emit_function_step(program, t_ctx, plan, cursors.csr_end.cursor())?;
-                // Count the row just added to the frame. This runs once
-                // for every row stepped, so after AGGSTEP has stepped over
-                // a whole peer group the counter holds the frame end's
-                // position in the buffer — the row first_value / nth_value
-                // seek to. Mirrors SQLite's `OP_AddImm regApp+1` inside
-                // `windowAggStep` (window.c:1726).
-                if let Some(frame_counters) = registers.frame_counters {
-                    run(program, CountOne(frame_counters.entered));
+    // The op itself, for every row of the group, after the offset test.
+    // `label_done` is the end of the op.
+    let op_rows =
+        |cx: &mut Scope<'_>, t_ctx: &mut TranslateCtx<'_>, label_done: Target| -> Result<()> {
+            // RETURN_ROW finalizes accumulators before emitting (SQLite's
+            // windowAggFinal at window.c:2284).
+            if matches!(op, WindowOp::ReturnRow) && window.frame.exclude.is_none() {
+                emit_window_agg_final(cx, window, &registers, &minmax, false);
+            }
+
+            cx.run(Repeat::new(|cx, label_continue| -> Result<()> {
+                if same_kind_range_offsets {
+                    match op {
+                        WindowOp::AggInverse => {
+                            let start_rowid = cx.run(RowidOfCursor(cursor_for_op.cursor()));
+                            let end_rowid = cx.run(RowidOfCursor(cursors.csr_end.cursor()));
+                            cx.run(JumpIf {
+                                lhs: start_rowid,
+                                is: Is::GreaterOrEqual,
+                                rhs: end_rowid,
+                                to: label_done,
+                            });
+                        }
+                        WindowOp::AggStep if !in_flush => {
+                            let end_rowid = cx.run(RowidOfCursor(cursor_for_op.cursor()));
+                            cx.run(JumpIf {
+                                lhs: end_rowid,
+                                is: Is::GreaterOrEqual,
+                                rhs: registers.rowid.value(),
+                                to: label_done,
+                            });
+                        }
+                        WindowOp::AggStep | WindowOp::ReturnRow => {}
+                    }
                 }
-            }
-        }
-        WindowOp::ReturnRow => {
-            emit_return_one_row(program, t_ctx, plan)?;
-        }
-        WindowOp::AggInverse => {
-            if let Some(frame_first_rowid) = registers.frame_first_rowid {
-                assert!(
-                    registers.frame_last_rowid.is_some(),
-                    "EXCLUDE frame rowid trackers must be allocated as a pair"
-                );
-                run(program, CountOne(frame_first_rowid));
-            } else {
-                emit_function_inverse(program, t_ctx, plan)?;
-                // Count the row that just left the frame; the counter is the
-                // frame start's buffer index minus one. Mirrors SQLite's
-                // `OP_AddImm regApp+0` inside `windowAggStep`
-                // (window.c:1726, `regApp+1-bInverse`).
-                if let Some(frame_counters) = registers.frame_counters {
-                    run(program, CountOne(frame_counters.left));
+
+                match op {
+                    WindowOp::AggStep => {
+                        if let Some(frame_last_rowid) = registers.frame_last_rowid {
+                            assert!(
+                                registers.frame_first_rowid.is_some(),
+                                "EXCLUDE frame rowid trackers must be allocated as a pair"
+                            );
+                            cx.run(CountOne(frame_last_rowid));
+                        } else {
+                            emit_function_step(cx, t_ctx, plan, cursors.csr_end.cursor())?;
+                            // Count the row just added to the frame. This runs once
+                            // for every row stepped, so after AGGSTEP has stepped over
+                            // a whole peer group the counter holds the frame end's
+                            // position in the buffer — the row first_value / nth_value
+                            // seek to. Mirrors SQLite's `OP_AddImm regApp+1` inside
+                            // `windowAggStep` (window.c:1726).
+                            if let Some(frame_counters) = registers.frame_counters {
+                                cx.run(CountOne(frame_counters.entered));
+                            }
+                        }
+                    }
+                    WindowOp::ReturnRow => {
+                        emit_return_one_row(cx, t_ctx, plan)?;
+                    }
+                    WindowOp::AggInverse => {
+                        if let Some(frame_first_rowid) = registers.frame_first_rowid {
+                            assert!(
+                                registers.frame_last_rowid.is_some(),
+                                "EXCLUDE frame rowid trackers must be allocated as a pair"
+                            );
+                            cx.run(CountOne(frame_first_rowid));
+                        } else {
+                            emit_function_inverse(cx, t_ctx, plan)?;
+                            // Count the row that just left the frame; the counter is the
+                            // frame start's buffer index minus one. Mirrors SQLite's
+                            // `OP_AddImm regApp+0` inside `windowAggStep`
+                            // (window.c:1726, `regApp+1-bInverse`).
+                            if let Some(frame_counters) = registers.frame_counters {
+                                cx.run(CountOne(frame_counters.left));
+                            }
+                        }
+                    }
                 }
+
+                // Delete the row we are done with (SQLite window.c:2346,
+                // `if( op==p->eDelete ) OP_Delete`), before advancing the cursor past it.
+                if window_delete_op(window) == Some(op) {
+                    cx.run(DeleteRowUnderCursor(&cursor_for_op));
+                }
+
+                // Advance the cursor. Three control-flow shapes mirroring SQLite's
+                // `windowCodeOp` tail at window.c:2351-2361:
+                //   - break_on_eof=Some: Next; on EOF fall through to a Goto that
+                //     jumps to the caller's break label.
+                //   - bPeer=true: Next; on EOF fall through to Goto label_done; else
+                //     fall through to the peer-group check below (is the next row
+                //     still in the same group?).
+                //   - bPeer=false, no break_on_eof: Next; on EOF fall through;
+                //     no peer check; label_done is the next instruction.
+                cx.run(Block::new(|cx, label_after_next| {
+                    cx.run(Advance {
+                        cursor: cursor_for_op.cursor(),
+                        has_row: label_after_next,
+                    });
+                    if let Some(break_target) = break_on_eof {
+                        cx.run(Jump(break_target));
+                    } else if b_peer {
+                        cx.run(Jump(label_done));
+                    }
+                }));
+
+                if b_peer {
+                    // Keep repeating this operation as long as the row we just moved
+                    // to is a peer of the cursor's current group (same ORDER BY
+                    // values), so a whole group is handled in one call. When the group
+                    // changes, record the new group's values in this cursor's entry of
+                    // `cursor_peer_values`. There is one entry per cursor, so the
+                    // start / current / end cursors can each be on a different group
+                    // during flush — needed for percent_rank / cume_dist. Mirrors
+                    // SQLite's `windowReadPeerValues` +
+                    // `windowIfNewPeer` tail (window.c:2363-2369); with no ORDER BY the
+                    // whole partition is one group, so this just loops to EOF.
+                    let temp_start = (order_by_len > 0).then(|| {
+                        cx.run(ReadColumns {
+                            cursor: cursor_for_op.cursor(),
+                            columns: &order_by_buffer_columns(window),
+                        })
+                    });
+                    emit_if_new_peer(
+                        cx,
+                        window,
+                        &plan.table_references,
+                        temp_start,
+                        peer_ref,
+                        label_continue,
+                        &t_ctx.resolver,
+                    )?;
+                }
+                Ok(())
+            }))
+        };
+
+    cx.run(Block::new(|cx, label_done| -> Result<()> {
+        // ROWS/GROUPS offsets use a countdown. RANGE offsets instead compare
+        // ORDER BY values and loop back after each peer group until the cursor
+        // reaches the value boundary.
+        match countdown {
+            Some(offset) if frame_mode == crate::ast::FrameMode::Range => {
+                cx.run(Repeat::new(|cx, range_loop_start| -> Result<()> {
+                    match op {
+                        WindowOp::AggInverse => {
+                            if matches!(window.frame.start, FrameBound::Following(_)) {
+                                emit_window_range_test(
+                                    cx,
+                                    plan,
+                                    RangeCmp::Le,
+                                    cursors.csr_current.cursor(),
+                                    offset,
+                                    FrameEdge::Start,
+                                    cursor_for_op.cursor(),
+                                    label_done,
+                                    &t_ctx.resolver,
+                                )?;
+                            } else {
+                                emit_window_range_test(
+                                    cx,
+                                    plan,
+                                    RangeCmp::Ge,
+                                    cursor_for_op.cursor(),
+                                    offset,
+                                    FrameEdge::Start,
+                                    cursors.csr_current.cursor(),
+                                    label_done,
+                                    &t_ctx.resolver,
+                                )?;
+                            }
+                        }
+                        WindowOp::AggStep => emit_window_range_test(
+                            cx,
+                            plan,
+                            RangeCmp::Gt,
+                            cursor_for_op.cursor(),
+                            offset,
+                            FrameEdge::End,
+                            cursors.csr_current.cursor(),
+                            label_done,
+                            &t_ctx.resolver,
+                        )?,
+                        WindowOp::ReturnRow => {
+                            unreachable!("RANGE offsets never gate RETURN_ROW directly")
+                        }
+                    }
+                    op_rows(cx, t_ctx, label_done)?;
+                    cx.run(Jump(range_loop_start));
+                    Ok(())
+                }))
             }
+            Some(offset) => {
+                cx.run(SkipOffsetRow {
+                    offset,
+                    to: label_done,
+                });
+                op_rows(cx, t_ctx, label_done)
+            }
+            None => op_rows(cx, t_ctx, label_done),
         }
-    }
-
-    // Delete the row we are done with (SQLite window.c:2346,
-    // `if( op==p->eDelete ) OP_Delete`), before advancing the cursor past it.
-    if window_delete_op(window) == Some(op) {
-        run(program, DeleteRowUnderCursor(&cursor_for_op));
-    }
-
-    // Advance the cursor. Three control-flow shapes mirroring SQLite's
-    // `windowCodeOp` tail at window.c:2351-2361:
-    //   - break_on_eof=Some: Next; on EOF fall through to a Goto that
-    //     jumps to the caller's break label.
-    //   - bPeer=true: Next; on EOF fall through to Goto label_done; else
-    //     fall through to the peer-group check below (is the next row
-    //     still in the same group?).
-    //   - bPeer=false, no break_on_eof: Next; on EOF fall through;
-    //     no peer check; label_done is the next instruction.
-    let label_after_next = run(program, NewTarget);
-    run(
-        program,
-        Advance {
-            cursor: cursor_for_op.cursor(),
-            has_row: label_after_next,
-        },
-    );
-    if let Some(break_target) = break_on_eof {
-        run(program, Jump(break_target));
-    } else if b_peer {
-        run(program, Jump(label_done));
-    }
-    run(program, PlaceTarget(label_after_next));
-
-    if b_peer {
-        // Keep repeating this operation as long as the row we just moved
-        // to is a peer of the cursor's current group (same ORDER BY
-        // values), so a whole group is handled in one call. When the group
-        // changes, record the new group's values in this cursor's entry of
-        // `cursor_peer_values`. There is one entry per cursor, so the
-        // start / current / end cursors can each be on a different group
-        // during flush — needed for percent_rank / cume_dist. Mirrors
-        // SQLite's `windowReadPeerValues` +
-        // `windowIfNewPeer` tail (window.c:2363-2369); with no ORDER BY the
-        // whole partition is one group, so this just loops to EOF.
-        let temp_start = (order_by_len > 0).then(|| {
-            run(
-                program,
-                ReadColumns {
-                    cursor: cursor_for_op.cursor(),
-                    columns: &order_by_buffer_columns(window),
-                },
-            )
-        });
-        emit_if_new_peer(
-            program,
-            window,
-            &plan.table_references,
-            temp_start,
-            peer_ref,
-            label_continue,
-            &t_ctx.resolver,
-        )?;
-    }
-
-    if let Some(range_loop_start) = range_loop_start {
-        run(program, Jump(range_loop_start));
-    }
-    run(program, PlaceTarget(label_done));
-
-    Ok(())
+    }))
 }
 
 /// Emit the code that adds one row into each function's running total (an
@@ -2846,7 +2719,7 @@ fn emit_window_op(
 /// a column it finds the register we just loaded instead of
 /// `source_row`. The cache is put back to how it was on the way out.
 fn emit_function_step(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
     read_csr: OpenCursor,
@@ -2912,78 +2785,67 @@ fn emit_function_step(
                 }
             })
             .collect();
-        let loaded_args = run(
-            program,
-            LoadArguments {
-                args: &args,
-                cursors: arg_cursors,
-                tables: &plan.table_references,
-                resolver: &mut t_ctx.resolver,
-            },
-        )?;
+        let loaded_args = cx.run(LoadArguments {
+            args: &args,
+            cursors: arg_cursors,
+            tables: &plan.table_references,
+            resolver: &mut t_ctx.resolver,
+        })?;
         t_ctx.resolver.expr_to_reg_cache_enabled = true;
 
         match &func.func {
             AccumulatorFunc::Agg(agg_func) => {
-                let filter = func
-                    .rewritten
-                    .as_ref()
-                    .and_then(|r| r.filter_expr.as_ref())
-                    .map(|f| {
-                        run(
-                            program,
-                            SkipUnlessFilter {
+                let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
+                if let Some(extremes) = minmax[i] {
+                    // The insert into the index ends the part that the
+                    // FILTER skips.
+                    let filter = filter
+                        .map(|f| {
+                            cx.run(SkipUnlessFilter {
                                 cursor: read_csr,
                                 filter: f,
                                 tables: &plan.table_references,
                                 resolver: &t_ctx.resolver,
-                            },
-                        )
-                    })
-                    .transpose()?;
-
-                if let Some(extremes) = minmax[i] {
-                    run(
-                        program,
-                        AddToFrameExtremes {
-                            extremes,
-                            value: &args[0],
-                            tables: &plan.table_references,
-                            resolver: &t_ctx.resolver,
-                            filter,
-                        },
-                    )?;
+                            })
+                        })
+                        .transpose()?;
+                    cx.run(AddToFrameExtremes {
+                        extremes,
+                        value: &args[0],
+                        tables: &plan.table_references,
+                        resolver: &t_ctx.resolver,
+                        filter,
+                    })?;
                 } else {
-                    run(
-                        program,
-                        AccumulatorStep {
-                            tables: &plan.table_references,
-                            args: AggArgumentSource::new_from_expression(
-                                agg_func,
-                                &args,
-                                &Distinctness::NonDistinct,
-                            ),
-                            into: accumulator,
-                            resolver: &t_ctx.resolver,
-                            fraction: None,
-                            best_row: None,
+                    run_unless_filtered(
+                        cx,
+                        filter,
+                        read_csr,
+                        &plan.table_references,
+                        &t_ctx.resolver,
+                        |cx| {
+                            cx.run(AccumulatorStep {
+                                tables: &plan.table_references,
+                                args: AggArgumentSource::new_from_expression(
+                                    agg_func,
+                                    &args,
+                                    &Distinctness::NonDistinct,
+                                ),
+                                into: accumulator,
+                                resolver: &t_ctx.resolver,
+                                fraction: None,
+                                best_row: None,
+                            })
                         },
                     )?;
-
-                    if let Some(filter) = filter {
-                        run(program, EndSkip(filter));
-                    }
                 }
             }
             AccumulatorFunc::Window(win_func) => {
-                run(
-                    program,
-                    WindowFunctionStep {
-                        func: win_func.clone(),
-                        args: loaded_args,
-                        into: accumulator,
-                    },
-                );
+                cx.run(WindowFunctionStep {
+                    func: win_func.clone(),
+                    args: loaded_args,
+                    into: accumulator,
+                });
             }
         }
     }
@@ -3010,7 +2872,7 @@ fn emit_function_step(
 /// knows what to subtract back out — the same way `emit_function_step`
 /// loads from `csr_end` when adding a row.
 fn emit_function_inverse(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
@@ -3035,64 +2897,81 @@ fn emit_function_inverse(
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
-        let loaded_args = run(
-            program,
-            LoadArguments {
-                args: &args,
-                cursors: vec![csr_start; args.len()],
-                tables: &plan.table_references,
-                resolver: &mut t_ctx.resolver,
-            },
-        )?;
+        let loaded_args = cx.run(LoadArguments {
+            args: &args,
+            cursors: vec![csr_start; args.len()],
+            tables: &plan.table_references,
+            resolver: &mut t_ctx.resolver,
+        })?;
 
         // A row skipped by FILTER when it entered was never added to the
         // totals (AggStep), so it must not be subtracted (AggInverse)
         // either — otherwise the running totals go wrong and `count(*)`
         // would go negative.
-        let filter = func
-            .rewritten
-            .as_ref()
-            .and_then(|r| r.filter_expr.as_ref())
-            .map(|f| {
-                run(
-                    program,
-                    SkipUnlessFilter {
+        let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
+        if let Some(extremes) = minmax[i] {
+            // The delete from the index ends the part that the FILTER skips.
+            let filter = filter
+                .map(|f| {
+                    cx.run(SkipUnlessFilter {
                         cursor: csr_start,
                         filter: f,
                         tables: &plan.table_references,
                         resolver: &t_ctx.resolver,
-                    },
-                )
-            })
-            .transpose()?;
-
-        if let Some(extremes) = minmax[i] {
-            run(
-                program,
-                RemoveFromFrameExtremes {
-                    extremes,
-                    value: loaded_args.expect("min/max has one argument").at(0),
-                    filter,
-                },
-            );
+                    })
+                })
+                .transpose()?;
+            cx.run(RemoveFromFrameExtremes {
+                extremes,
+                value: loaded_args.expect("min/max has one argument").at(0),
+                filter,
+            });
         } else {
-            run(
-                program,
-                AccumulatorInverse {
-                    func: func.func.clone(),
-                    args: loaded_args,
-                    from: accumulator,
+            run_unless_filtered(
+                cx,
+                filter,
+                csr_start,
+                &plan.table_references,
+                &t_ctx.resolver,
+                |cx| {
+                    cx.run(AccumulatorInverse {
+                        func: func.func.clone(),
+                        args: loaded_args,
+                        from: accumulator,
+                    });
+                    Ok(())
                 },
-            );
-
-            if let Some(filter) = filter {
-                run(program, EndSkip(filter));
-            }
+            )?;
         }
     }
     t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
     t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
     Ok(())
+}
+
+/// Runs `body` in a part that the statement jumps over unless the FILTER
+/// condition `filter` of a window function is true for the row that
+/// `cursor` is on. Without a FILTER, runs `body` alone.
+fn run_unless_filtered<R>(
+    cx: &mut Scope,
+    filter: Option<&Expr>,
+    cursor: OpenCursor,
+    tables: &TableReferences,
+    resolver: &Resolver,
+    body: impl FnOnce(&mut Scope<'_>) -> Result<R>,
+) -> Result<R> {
+    match filter {
+        Some(filter) => cx.run(
+            SkipUnlessFilter {
+                cursor,
+                filter,
+                tables,
+                resolver,
+            }
+            .try_over(body),
+        ),
+        None => body(cx),
+    }
 }
 
 /// Emit the per-output-row lookup for every `lag` / `lead` function in the
@@ -3114,11 +2993,7 @@ fn emit_function_inverse(
 /// cursors. The result goes into the function's result register
 /// (`results + i`); later, when the SELECT output is built, the
 /// expression cache points the function's value at that register.
-fn emit_lag_lead_lookup(
-    program: &mut ProgramBuilder,
-    t_ctx: &mut TranslateCtx,
-    plan: &SelectPlan,
-) -> Result<()> {
+fn emit_lag_lead_lookup(cx: &mut Scope, t_ctx: &mut TranslateCtx, plan: &SelectPlan) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let window = plan.window.as_ref().expect("missing window");
     let results = meta.registers.results;
@@ -3152,24 +3027,21 @@ fn emit_lag_lead_lookup(
         }
         };
 
-        run(
-            program,
-            ReadNeighborRow {
-                current: csr_current,
-                lookup: csr_app,
-                value_column: buffer_column(args.first()),
-                side,
-                // The default offset is 1.
-                distance: if args.len() < 2 {
-                    Distance::One
-                } else {
-                    Distance::Column(buffer_column(args.get(1)))
-                },
-                // The default value is NULL.
-                default: (args.len() >= 3).then(|| buffer_column(args.get(2))),
-                into: results.at(i),
+        cx.run(ReadNeighborRow {
+            current: csr_current,
+            lookup: csr_app,
+            value_column: buffer_column(args.first()),
+            side,
+            // The default offset is 1.
+            distance: if args.len() < 2 {
+                Distance::One
+            } else {
+                Distance::Column(buffer_column(args.get(1)))
             },
-        );
+            // The default value is NULL.
+            default: (args.len() >= 3).then(|| buffer_column(args.get(2))),
+            into: results.at(i),
+        });
     }
 
     Ok(())
@@ -3193,7 +3065,7 @@ fn emit_lag_lead_lookup(
 ///   lbl:
 /// ```
 fn emit_first_value_nth_value_lookup(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
@@ -3255,18 +3127,15 @@ fn emit_first_value_nth_value_lookup(
         let frame_counters = registers
             .frame_counters
             .expect("frame_counters must exist when a window contains first_value/nth_value");
-        run(
-            program,
-            ReadFrameRow {
-                current: csr_current,
-                lookup: csr_app,
-                value_column: arg_value_col,
-                nth,
-                left: frame_counters.left,
-                entered: frame_counters.entered,
-                into: registers.results.at(i),
-            },
-        );
+        cx.run(ReadFrameRow {
+            current: csr_current,
+            lookup: csr_app,
+            value_column: arg_value_col,
+            nth,
+            left: frame_counters.left,
+            entered: frame_counters.entered,
+            into: registers.results.at(i),
+        });
     }
 
     Ok(())
@@ -3277,11 +3146,7 @@ fn emit_first_value_nth_value_lookup(
 /// output time, then Gosub to the shared row-output subroutine. Mirrors
 /// SQLite's `windowReturnOneRow` (`window.c:1816-1990`), restricted to the
 /// streaming code path.
-fn emit_return_one_row(
-    program: &mut ProgramBuilder,
-    t_ctx: &mut TranslateCtx,
-    plan: &SelectPlan,
-) -> Result<()> {
+fn emit_return_one_row(cx: &mut Scope, t_ctx: &mut TranslateCtx, plan: &SelectPlan) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let labels = meta.labels;
     let registers = meta.registers;
@@ -3291,25 +3156,22 @@ fn emit_return_one_row(
         .map(|(_, col_idx)| *col_idx)
         .collect();
 
-    run(
-        program,
-        ReadTableColumns {
-            cursor: meta.cursors.csr_current.cursor(),
-            columns: &carried,
-            into: registers.carried_columns,
-        },
-    );
+    cx.run(ReadTableColumns {
+        cursor: meta.cursors.csr_current.cursor(),
+        columns: &carried,
+        into: registers.carried_columns,
+    });
 
     let window = plan.window.as_ref().expect("missing window");
     if window.frame.exclude.is_some() {
-        emit_window_full_scan(program, t_ctx, plan)?;
+        emit_window_full_scan(cx, t_ctx, plan)?;
     } else {
         // Per-row lookups for functions whose value is computed at output
         // time (first_value / nth_value / lag / lead). Each writes the
         // function's result before the outer query reads it via
         // `emit_select_result`'s expression-cache lookup.
-        emit_first_value_nth_value_lookup(program, t_ctx, plan)?;
-        emit_lag_lead_lookup(program, t_ctx, plan)?;
+        emit_first_value_nth_value_lookup(cx, t_ctx, plan)?;
+        emit_lag_lead_lookup(cx, t_ctx, plan)?;
     }
 
     // The select-result / sorter-insert code is a shared subroutine —
@@ -3318,7 +3180,7 @@ fn emit_return_one_row(
     // DISTINCT's on-conflict label in particular) must resolve to exactly
     // one address. Mirrors SQLite's `OP_Gosub regGosub, addrGosub` at the
     // end of `windowReturnOneRow` (window.c:1988).
-    run(program, Call(labels.row_output));
+    cx.run(Call(labels.row_output));
 
     Ok(())
 }
@@ -3328,54 +3190,51 @@ fn emit_return_one_row(
 /// ORDER BY sorter), applying OFFSET, LIMIT and SELECT DISTINCT
 /// de-duplication. This is the window-loop half of what SQLite emits once
 /// as the `addrGosub` target in `select.c`.
+///
+/// `window_processing_end` is the instruction just past all window
+/// processing. A LIMIT that is reached jumps there.
 fn emit_row_output_subroutine(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
+    window_processing_end: Target,
 ) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let labels = meta.labels;
 
-    run(
-        program,
-        BeginSub {
-            sub: labels.row_output,
-            entry: Entry::CalledOnly,
-        },
-    );
+    cx.run(
+        labels
+            .row_output
+            .body(Entry::CalledOnly, |cx| -> Result<()> {
+                cx.run(Block::new(|cx, skip_returning_row| -> Result<()> {
+                    t_ctx.resolver.enable_expr_to_reg_cache();
 
-    let skip_returning_row = run(program, NewTarget);
-    t_ctx.resolver.enable_expr_to_reg_cache();
+                    if plan.order_by.is_empty() {
+                        emit_select_result(
+                            cx.seam_program(),
+                            &t_ctx.resolver,
+                            plan,
+                            Some(window_processing_end.seam_to_label()),
+                            Some(skip_returning_row.seam_to_label()),
+                            t_ctx.reg_nonagg_emit_once_flag,
+                            t_ctx.reg_offset,
+                            t_ctx.reg_result_cols_start.unwrap(),
+                            t_ctx.limit_ctx,
+                        )
+                    } else {
+                        EmitOrderBy::sorter_insert(cx.seam_program(), t_ctx, plan)
+                    }
+                }))?;
 
-    if plan.order_by.is_empty() {
-        emit_select_result(
-            program,
-            &t_ctx.resolver,
-            plan,
-            Some(labels.window_processing_end.seam_to_label()),
-            Some(skip_returning_row.seam_to_label()),
-            t_ctx.reg_nonagg_emit_once_flag,
-            t_ctx.reg_offset,
-            t_ctx.reg_result_cols_start.unwrap(),
-            t_ctx.limit_ctx,
-        )?;
-    } else {
-        EmitOrderBy::sorter_insert(program, t_ctx, plan)?;
-    }
-
-    run(program, PlaceTarget(skip_returning_row));
-
-    if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
-        let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
-        run(
-            program,
-            PlaceTarget(Target::seam_from_label(distinct_ctx.label_on_conflict)),
-        );
-    }
-
-    run(program, Return(labels.row_output));
-
-    Ok(())
+                if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
+                    let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
+                    cx.run(PlaceTarget(Target::seam_from_label(
+                        distinct_ctx.label_on_conflict,
+                    )));
+                }
+                Ok(())
+            }),
+    )
 }
 
 /// Emit the flush subroutine for window processing — the code that runs
@@ -3412,38 +3271,78 @@ pub fn emit_window_flush(
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> crate::Result<()> {
+    let cx = &mut Scope::new(program);
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let labels = meta.labels;
     let registers = meta.registers;
     let cursors = meta.cursors.clone();
 
-    let label_empty = run(program, NewTarget);
-    let label_break = run(program, NewTarget);
-
     // Fallthrough entry: the source loop just ended. Null the return
     // register so the trailing Return falls through past this subroutine.
-    program.add_comment(program.offset(), "return remaining buffered rows");
-    // Subroutine entry: a Gosub at a partition boundary lands after the
-    // Null that this operation emits for the fallthrough entry.
-    run(
-        program,
-        BeginSub {
-            sub: labels.flush_buffer,
-            entry: Entry::RunsInPlaceLast,
-        },
-    );
+    cx.comment("return remaining buffered rows");
+    // `window_processing_end` is the instruction just past all window
+    // processing: the fallthrough entry jumps there over the row-output
+    // subroutine, and so does a LIMIT that is reached.
+    cx.run(Block::new(|cx, window_processing_end| -> Result<()> {
+        // Subroutine entry: a Gosub at a partition boundary lands after the
+        // Null that this operation emits for the fallthrough entry.
+        cx.run(
+            labels
+                .flush_buffer
+                .body(Entry::RunsInPlaceLast, |cx| -> Result<()> {
+                    cx.run(Block::new(|cx, label_empty| {
+                        cx.run(Block::new(|cx, label_break| {
+                            emit_flush_rows(cx, t_ctx, plan, label_empty, label_break)
+                        }))
+                    }))?;
 
+                    cx.run(ClearTempTable(&cursors.csr_current));
+                    if let Some(frame_first_rowid) = registers.frame_first_rowid {
+                        let frame_last_rowid = registers
+                            .frame_last_rowid
+                            .expect("EXCLUDE frame rowid trackers must be allocated as a pair");
+                        cx.run(SetCount {
+                            counter: frame_first_rowid,
+                            to: 1,
+                        });
+                        cx.run(SetCount {
+                            counter: frame_last_rowid,
+                            to: 0,
+                        });
+                    }
+                    Ok(())
+                }),
+        )?;
+
+        // The fallthrough entry (end of source) continues past the Return;
+        // jump over the row-output subroutine body that follows.
+        cx.run(Jump(window_processing_end));
+
+        emit_row_output_subroutine(cx, t_ctx, plan, window_processing_end)
+    }))
+}
+
+/// The rows of the flush: the final AGGSTEP and the loops that emit the
+/// rows that are left. Jumps to `label_empty` when the buffer is empty, and
+/// to `label_break` when the rows are done.
+fn emit_flush_rows(
+    cx: &mut Scope,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+    label_empty: Target,
+    label_break: Target,
+) -> Result<()> {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let registers = meta.registers;
+    let csr_write = meta.cursors.csr_write.cursor();
     // Detect empty partition. Rewind csr_write sets its position to the
     // first row and jumps to label_empty when the table is empty; csr_write
     // isn't used past flush so resetting its position is harmless.
-    run(
-        program,
-        Position {
-            cursor: cursors.csr_write.cursor(),
-            at: Place::First,
-            if_empty: label_empty,
-        },
-    );
+    cx.run(Position {
+        cursor: csr_write,
+        at: Place::First,
+        if_empty: label_empty,
+    });
 
     // The flush uses the same three patterns, chosen by the frame's
     // bounds, as the main loop. Mirrors SQLite's three flush paths at
@@ -3459,7 +3358,7 @@ pub fn emit_window_flush(
         // final AGGSTEP keeps its delay count: any rows the frame end
         // never reached must stay out of the totals.
         emit_window_op(
-            program,
+            cx,
             t_ctx,
             plan,
             WindowOp::AggStep,
@@ -3471,7 +3370,7 @@ pub fn emit_window_flush(
             && matches!(window.frame.start, FrameBound::Preceding(_));
         if inverse_before_return {
             emit_window_op(
-                program,
+                cx,
                 t_ctx,
                 plan,
                 WindowOp::AggInverse,
@@ -3480,7 +3379,7 @@ pub fn emit_window_flush(
                 true,
             )?;
         }
-        emit_window_op(program, t_ctx, plan, WindowOp::ReturnRow, None, None, true)?;
+        emit_window_op(cx, t_ctx, plan, WindowOp::ReturnRow, None, None, true)?;
     } else if matches!(window.frame.start, FrameBound::Following(_)) {
         // Pattern A flush (window.c:3057-3084): two-stage loop.
         //
@@ -3506,7 +3405,7 @@ pub fn emit_window_flush(
         // pick up whatever the main loop left unfinished. Once AGGINVERSE
         // runs out of rows (csr_start hits EOF), the second loop emits the
         // rows that remain, with the totals now final.
-        emit_window_op(program, t_ctx, plan, WindowOp::AggStep, None, None, true)?;
+        emit_window_op(cx, t_ctx, plan, WindowOp::AggStep, None, None, true)?;
         let (return_row_countdown, agg_inverse_countdown) =
             if window.frame.mode == crate::ast::FrameMode::Range {
                 (None, registers.start_offset)
@@ -3515,63 +3414,65 @@ pub fn emit_window_flush(
             } else {
                 (registers.end_offset, registers.start_offset)
             };
-        let label_after_inverse_eof = run(program, NewTarget);
-        let label_loop_1 = run(program, NewTarget);
-        run(program, PlaceTarget(label_loop_1));
-        if window.frame.mode == crate::ast::FrameMode::Range {
-            emit_window_op(
-                program,
-                t_ctx,
-                plan,
-                WindowOp::AggInverse,
-                agg_inverse_countdown,
-                Some(label_after_inverse_eof),
-                true,
-            )?;
-            emit_window_op(
-                program,
-                t_ctx,
-                plan,
-                WindowOp::ReturnRow,
-                return_row_countdown,
-                Some(label_break),
-                true,
-            )?;
-        } else {
-            emit_window_op(
-                program,
-                t_ctx,
-                plan,
-                WindowOp::ReturnRow,
-                return_row_countdown,
-                Some(label_break),
-                true,
-            )?;
-            emit_window_op(
-                program,
-                t_ctx,
-                plan,
-                WindowOp::AggInverse,
-                agg_inverse_countdown,
-                Some(label_after_inverse_eof),
-                true,
-            )?;
-        }
-        run(program, Jump(label_loop_1));
+        cx.run(Block::new(|cx, label_after_inverse_eof| {
+            cx.run(Repeat::new(|cx, label_loop_1| -> Result<()> {
+                if window.frame.mode == crate::ast::FrameMode::Range {
+                    emit_window_op(
+                        cx,
+                        t_ctx,
+                        plan,
+                        WindowOp::AggInverse,
+                        agg_inverse_countdown,
+                        Some(label_after_inverse_eof),
+                        true,
+                    )?;
+                    emit_window_op(
+                        cx,
+                        t_ctx,
+                        plan,
+                        WindowOp::ReturnRow,
+                        return_row_countdown,
+                        Some(label_break),
+                        true,
+                    )?;
+                } else {
+                    emit_window_op(
+                        cx,
+                        t_ctx,
+                        plan,
+                        WindowOp::ReturnRow,
+                        return_row_countdown,
+                        Some(label_break),
+                        true,
+                    )?;
+                    emit_window_op(
+                        cx,
+                        t_ctx,
+                        plan,
+                        WindowOp::AggInverse,
+                        agg_inverse_countdown,
+                        Some(label_after_inverse_eof),
+                        true,
+                    )?;
+                }
+                cx.run(Jump(label_loop_1));
+                Ok(())
+            }))
+        }))?;
 
-        run(program, PlaceTarget(label_after_inverse_eof));
-        let label_loop_2 = run(program, NewTarget);
-        run(program, PlaceTarget(label_loop_2));
-        emit_window_op(
-            program,
-            t_ctx,
-            plan,
-            WindowOp::ReturnRow,
-            None,
-            Some(label_break),
-            true,
-        )?;
-        run(program, Jump(label_loop_2));
+        cx.run(Repeat::new(|cx, label_loop_2| -> Result<()> {
+            emit_window_op(
+                cx,
+                t_ctx,
+                plan,
+                WindowOp::ReturnRow,
+                None,
+                Some(label_break),
+                true,
+            )?;
+            cx.run(Jump(label_loop_2));
+            Ok(())
+        }))?;
     } else {
         // Pattern C flush (window.c:3085-3094): paired RETURN_ROW +
         // AGGINVERSE in a single loop.
@@ -3587,63 +3488,30 @@ pub fn emit_window_flush(
         // delay count and csr_start moves forward one row for each row
         // emitted; for `N PRECEDING` the delay count lets the frame grow
         // to N+1 rows before csr_start starts moving.
-        emit_window_op(program, t_ctx, plan, WindowOp::AggStep, None, None, true)?;
-        let label_loop_start = run(program, NewTarget);
-        run(program, PlaceTarget(label_loop_start));
-        emit_window_op(
-            program,
-            t_ctx,
-            plan,
-            WindowOp::ReturnRow,
-            None,
-            Some(label_break),
-            true,
-        )?;
-        emit_window_op(
-            program,
-            t_ctx,
-            plan,
-            WindowOp::AggInverse,
-            registers.start_offset,
-            None,
-            true,
-        )?;
-        run(program, Jump(label_loop_start));
+        emit_window_op(cx, t_ctx, plan, WindowOp::AggStep, None, None, true)?;
+        cx.run(Repeat::new(|cx, label_loop_start| -> Result<()> {
+            emit_window_op(
+                cx,
+                t_ctx,
+                plan,
+                WindowOp::ReturnRow,
+                None,
+                Some(label_break),
+                true,
+            )?;
+            emit_window_op(
+                cx,
+                t_ctx,
+                plan,
+                WindowOp::AggInverse,
+                registers.start_offset,
+                None,
+                true,
+            )?;
+            cx.run(Jump(label_loop_start));
+            Ok(())
+        }))?;
     }
-
-    run(program, PlaceTarget(label_break));
-    run(program, PlaceTarget(label_empty));
-
-    run(program, ClearTempTable(&cursors.csr_current));
-    if let Some(frame_first_rowid) = registers.frame_first_rowid {
-        let frame_last_rowid = registers
-            .frame_last_rowid
-            .expect("EXCLUDE frame rowid trackers must be allocated as a pair");
-        run(
-            program,
-            SetCount {
-                counter: frame_first_rowid,
-                to: 1,
-            },
-        );
-        run(
-            program,
-            SetCount {
-                counter: frame_last_rowid,
-                to: 0,
-            },
-        );
-    }
-    run(program, ReturnOrContinue(labels.flush_buffer));
-
-    // The fallthrough entry (end of source) continues past the Return;
-    // jump over the row-output subroutine body that follows.
-    run(program, Jump(labels.window_processing_end));
-
-    emit_row_output_subroutine(program, t_ctx, plan)?;
-
-    run(program, PlaceTarget(labels.window_processing_end));
-
     Ok(())
 }
 
@@ -3659,9 +3527,4 @@ fn order_by_buffer_columns(window: &Window) -> Vec<usize> {
             _ => unreachable!("expected Column in window.order_by, got {:?}", expr),
         })
         .collect()
-}
-
-/// Runs one operation on the program.
-fn run<O: Operation>(program: &mut ProgramBuilder, operation: O) -> O::Output {
-    Scope::new(program).run(operation)
 }
