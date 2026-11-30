@@ -7,6 +7,7 @@ use crate::{
     ops::{
         aggregate::{AccumulatorStep, AggregateFinal, AggregateRowStep, BestRow, Duplicate},
         state::{Counter, EndSkip, Place, SkipOffsetRow, SkipWhenTrue},
+        subroutine::{Call, Sub},
         Scope, Val, Vals,
     },
     schema::Table,
@@ -165,10 +166,7 @@ pub fn emit_ungrouped_aggregation<'a>(
             } = &subquery.state
             {
                 if subquery.origin == SubqueryOrigin::SelectList {
-                    program.emit_insn(Insn::Gosub {
-                        target_pc: subroutine.label,
-                        return_reg: subroutine.return_reg,
-                    });
+                    Scope::new(program).run(Call(Sub::seam_from_stored(*subroutine)));
                 }
             }
         }

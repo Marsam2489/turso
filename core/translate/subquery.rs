@@ -12,6 +12,13 @@ use super::{
     planner::{resolve_window_and_aggregate_functions, TableMask},
     select::first_aggregate_without_over_clause,
 };
+use crate::ops::{
+    state::{EndSkip, SkipAfterFirstRun},
+    subroutine::{
+        BeginFillOnce, BeginSub, Call, DeclareSub, EndFillOnce, Entry, ReturnOrContinue, Sub,
+    },
+    Scope,
+};
 use crate::translate::expr::comparison_affinity;
 use crate::translate::expr::expr_type::query_column_type;
 use crate::turso_assert;
@@ -1895,10 +1902,7 @@ fn reuse_materialized_cte(
     let Some(cte_info) = program.get_materialized_cte(cte_id).cloned() else {
         return false;
     };
-    program.emit_insn(Insn::Gosub {
-        target_pc: cte_info.fill_subroutine.label,
-        return_reg: cte_info.fill_subroutine.return_reg,
-    });
+    Scope::new(program).run(Call(Sub::seam_from_stored(cte_info.fill_subroutine)));
     if from_clause_subquery.materialized_cursor_id.is_some() {
         tracing::trace!(
             cte_id,
@@ -2287,14 +2291,10 @@ fn emit_indexed_materialized_subquery(
         };
     }
 
-    let build_end = if plan_is_correlated(plan) {
+    let build = if plan_is_correlated(plan) {
         None
     } else {
-        let label = program.allocate_label();
-        program.emit_insn(Insn::Once {
-            target_pc_when_reentered: label,
-        });
-        Some(label)
+        Some(Scope::new(program).run(SkipAfterFirstRun))
     };
     program.emit_insn(Insn::OpenEphemeral {
         cursor_id,
@@ -2317,8 +2317,8 @@ fn emit_indexed_materialized_subquery(
         }
     }
 
-    if let Some(build_end) = build_end {
-        program.preassign_label_to_next_insn(build_end);
+    if let Some(build) = build {
+        Scope::new(program).run(EndSkip(build));
     }
 
     Ok(())
@@ -2356,27 +2356,10 @@ fn emit_materialized_subquery_table(
     // A correlated parent query can reach this code more than once.
     // SQLite keeps an uncorrelated FROM source for the full statement, and
     // fills it in a subroutine that later references of a CTE call too.
-    let fill_subroutine = if plan_is_correlated(plan) {
+    let fill = if plan_is_correlated(plan) {
         None
     } else {
-        let fill_subroutine = Subroutine {
-            label: program.allocate_label(),
-            return_reg: program.alloc_register(),
-        };
-        let fill_end = program.allocate_label();
-        let after_subroutine = program.allocate_label();
-        program.emit_insn(Insn::Gosub {
-            target_pc: fill_subroutine.label,
-            return_reg: fill_subroutine.return_reg,
-        });
-        program.emit_insn(Insn::Goto {
-            target_pc: after_subroutine,
-        });
-        program.preassign_label_to_next_insn(fill_subroutine.label);
-        program.emit_insn(Insn::Once {
-            target_pc_when_reentered: fill_end,
-        });
-        Some((fill_subroutine, fill_end, after_subroutine))
+        Some(Scope::new(program).run(BeginFillOnce))
     };
 
     // Open the ephemeral table
@@ -2411,20 +2394,13 @@ fn emit_materialized_subquery_table(
         }
     }
 
-    if let Some((fill_subroutine, fill_end, after_subroutine)) = fill_subroutine {
-        program.preassign_label_to_next_insn(fill_end);
-        program.emit_insn(Insn::Return {
-            return_reg: fill_subroutine.return_reg,
-            can_fallthrough: false,
-        });
-        program.preassign_label_to_next_insn(after_subroutine);
-    }
+    let fill_subroutine = fill.map(|fill| Scope::new(program).run(EndFillOnce(fill)));
 
-    let shared_table = fill_subroutine.map(|(fill_subroutine, _, _)| MaterializedCteInfo {
+    let shared_table = fill_subroutine.map(|fill_subroutine| MaterializedCteInfo {
         cursor_id,
         table: ephemeral_table,
         num_columns: columns.len(),
-        fill_subroutine,
+        fill_subroutine: fill_subroutine.stored(),
     });
     Ok((result_columns_start_reg, cursor_id, shared_table))
 }
@@ -2497,12 +2473,8 @@ pub fn emit_non_from_clause_subquery(
             }
         }
 
-        let label_skip_after_first_run = if !is_correlated {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::Once {
-                target_pc_when_reentered: label,
-            });
-            Some(label)
+        let first_run = if !is_correlated {
+            Some(Scope::new(program).run(SkipAfterFirstRun))
         } else {
             None
         };
@@ -2527,15 +2499,12 @@ pub fn emit_non_from_clause_subquery(
         };
 
         let subroutine = if is_correlated || !matches!(query_type, SubqueryType::In { .. }) {
-            let subroutine = Subroutine {
-                label: program.allocate_label(),
-                return_reg: program.alloc_register(),
-            };
-            program.emit_insn(Insn::BeginSubrtn {
-                dest: subroutine.return_reg,
-                dest_end: None,
+            let mut cx = Scope::new(program);
+            let subroutine = cx.run(DeclareSub);
+            cx.run(BeginSub {
+                sub: subroutine,
+                entry: Entry::RunsInPlaceFirst,
             });
-            program.preassign_label_to_next_insn(subroutine.label);
             Some(subroutine)
         } else {
             None
@@ -2574,19 +2543,16 @@ pub fn emit_non_from_clause_subquery(
         }
         emit_plan(program)?;
         if let Some(subroutine) = subroutine {
-            program.emit_insn(Insn::Return {
-                return_reg: subroutine.return_reg,
-                can_fallthrough: true,
-            });
+            Scope::new(program).run(ReturnOrContinue(subroutine));
         }
         // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
         if !matches!(query_type, SubqueryType::Exists { .. }) {
             program.pop_current_parent_explain();
         }
-        if let Some(label) = label_skip_after_first_run {
-            program.preassign_label_to_next_insn(label);
+        if let Some(first_run) = first_run {
+            Scope::new(program).run(EndSkip(first_run));
         }
-        Ok(subroutine)
+        Ok(subroutine.map(Sub::stored))
     })
 }
 
