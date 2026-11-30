@@ -25,7 +25,7 @@
 16 core/translate/group_by.rs
 2 core/translate/index.rs
 188 core/translate/insert.rs
-84 core/translate/integrity_check.rs
+35 core/translate/integrity_check.rs
 12 core/translate/main_loop/body.rs
 21 core/translate/main_loop/close.rs
 10 core/translate/main_loop/conditions.rs
