@@ -817,7 +817,7 @@ expect error {
     operator does not exist: double precision % integer
 }
 expect @tursopg {
-    1.0
+    1.5
 }
 
 # tursopg gives the type text to a uuid that a cast returns, so it compares a
