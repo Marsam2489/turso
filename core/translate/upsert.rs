@@ -1531,7 +1531,7 @@ pub fn emit_upsert(
         program.emit_null(layout.to_register(new_start, alias_idx), None);
     }
     let record_reg = program.alloc_register();
-    emit_make_record(program, table.columns().iter(), new_start, record_reg);
+    emit_make_record(program, &*table.require_btree()?, new_start, record_reg)?;
 
     let cdc_wants_before =
         ctx.cdc_table.is_some() && program.capture_data_changes_info().has_before();

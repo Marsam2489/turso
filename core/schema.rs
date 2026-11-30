@@ -6695,6 +6695,20 @@ impl BTreeTable {
         self.logical_to_physical_map[logical]
     }
 
+    /// The affinities of the stored columns, in the order the record holds
+    /// them: a WITHOUT ROWID table stores its PRIMARY KEY columns first.
+    pub fn stored_column_affinities(&self) -> Result<Vec<Affinity>, TryReserveError> {
+        let layout = self.column_layout()?;
+        let mut affinities = Vec::try_with_capacity_ext(layout.num_non_virtual_cols())?;
+        for offset in 0..layout.num_non_virtual_cols() {
+            let column = layout
+                .column_idx_for_offset(offset)
+                .expect("every record offset holds a column");
+            affinities.push(self.columns[column].affinity());
+        }
+        Ok(affinities)
+    }
+
     /// Returns the column stored at record offset `physical`, the reverse of
     /// [Self::logical_to_physical_column].
     pub fn column_at_physical_offset(&self, physical: usize) -> Option<&Column> {
