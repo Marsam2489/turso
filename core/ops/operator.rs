@@ -1,5 +1,5 @@
 //! The operators of an expression on values that are already computed:
-//! an operator that is one instruction, and a comparison.
+//! an operator that is one instruction, a comparison, and a test as a value.
 //!
 //! The paths in the comments are relative to `core/translate/`.
 
@@ -160,6 +160,59 @@ impl Operation for JumpWhen {
     fn lower(self, program: &mut ProgramBuilder) {
         let jump_if_null = matches!(self.when_unknown, WhenUnknown::Jump);
         emit_comparison(program, &self.comparison, self.target.label, jump_if_null);
+    }
+}
+
+/// A test that is true or false, or unknown for a comparison with
+/// `Nulls::Unknown`.
+pub enum Test {
+    Holds(Comparison),
+    /// Sites: `x IS NULL` and `x ISNULL` (`expr/translator.rs`).
+    IsNull(Val),
+    /// Sites: `x NOT NULL` and `x NOTNULL` (`expr/translator.rs`).
+    IsNotNull(Val),
+}
+
+/// Puts the result of `test` in `into`: 1 when it is true, 0 when it is
+/// false, NULL when it is unknown.
+///
+/// The lowering owns the jump over the instruction that sets "not true".
+/// Sites: the value of a comparison (`expr/binary.rs`), and the two tests
+/// for NULL.
+pub struct TruthOf {
+    pub test: Test,
+    pub into: Val,
+}
+
+impl Operation for TruthOf {
+    type Output = ();
+
+    fn lower(self, program: &mut ProgramBuilder) {
+        let dest = self.into.reg;
+        let is_true = program.allocate_label();
+        program.emit_insn(Insn::Integer { value: 1, dest });
+        let mut null_operands = None;
+        match &self.test {
+            Test::Holds(comparison) => {
+                emit_comparison(program, comparison, is_true, false);
+                if matches!(comparison.nulls, Nulls::Unknown) {
+                    null_operands = Some((comparison.lhs.reg, comparison.rhs.reg));
+                }
+            }
+            Test::IsNull(value) => program.emit_insn(Insn::IsNull {
+                reg: value.reg,
+                target_pc: is_true,
+            }),
+            Test::IsNotNull(value) => program.emit_insn(Insn::NotNull {
+                reg: value.reg,
+                target_pc: is_true,
+            }),
+        }
+        match null_operands {
+            Some((rg1, rg2)) => program.emit_insn(Insn::ZeroOrNull { rg1, rg2, dest }),
+            None => program.emit_insn(Insn::Integer { value: 0, dest }),
+        }
+        program.preassign_label_to_next_insn(is_true);
     }
 }
 

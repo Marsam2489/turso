@@ -2,7 +2,8 @@ use super::*;
 use crate::ops::{
     function_call::{CallFunctionOnValues, Computed},
     operator::{
-        ApplyOperator, Comparison, JumpWhen, Nulls, Relation, TwoValueOperator, WhenUnknown,
+        ApplyOperator, Comparison, JumpWhen, Nulls, Relation, Test, TruthOf, TwoValueOperator,
+        WhenUnknown,
     },
     row_write::Target,
     Scope, Val,
@@ -529,8 +530,21 @@ pub(super) fn emit_binary_insn(
         affinity = comparison_affinity(lhs_expr, rhs_expr, &metadata);
     }
     let collation = || comparison_collation(lhs_expr, rhs_expr, &metadata);
-    let cmp_flags = || CmpInsFlags::default().with_affinity(affinity);
 
+    if let Some((relation, nulls)) = Relation::of(op) {
+        Scope::new(program).run(TruthOf {
+            test: Test::Holds(Comparison {
+                relation,
+                lhs: Val::seam_from_register(lhs),
+                rhs: Val::seam_from_register(rhs),
+                affinity,
+                collation: collation()?,
+                nulls,
+            }),
+            into: Val::seam_from_register(target_register),
+        });
+        return Ok(());
+    }
     if let Some(operator) = TwoValueOperator::of(op) {
         Scope::new(program).run(ApplyOperator {
             operator,
@@ -542,138 +556,6 @@ pub(super) fn emit_binary_insn(
     }
 
     match op {
-        ast::Operator::NotEquals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Ne {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Equals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Eq {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Less => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Lt {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::LessEquals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Le {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Greater => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Gt {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::GreaterEquals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Ge {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Is => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr(
-                program,
-                Insn::Eq {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: CmpInsFlags::default().null_eq().with_affinity(affinity),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-            );
-        }
-        ast::Operator::IsNot => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr(
-                program,
-                Insn::Ne {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: CmpInsFlags::default().null_eq().with_affinity(affinity),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-            );
-        }
         #[cfg(feature = "json")]
         op @ (ast::Operator::ArrowRight | ast::Operator::ArrowRightShift) => {
             let json_func = match op {

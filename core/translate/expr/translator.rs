@@ -1,7 +1,9 @@
 use super::*;
 use crate::dialect::CastDecision;
 use crate::ops::{
+    eval::{Eval, Hoist},
     function_call::{Arguments, CallFunction, NoArguments, ReadAs, Registers, ResultPlace},
+    operator::{Test, TruthOf},
     Scope, Val,
 };
 use crate::types::StrictType;
@@ -3242,22 +3244,17 @@ fn translate_is_null_expr(
     let ast::Expr::IsNull(expr) = expr else {
         unreachable!("translate_is_null_expr expects Expr::IsNull");
     };
-    let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, expr, reg, resolver)?;
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: target_register,
+    let mut cx = Scope::new(program);
+    let value = cx.run(Eval {
+        expr,
+        tables: referenced_tables,
+        resolver,
+        hoist: Hoist::Allowed,
+    })?;
+    cx.run(TruthOf {
+        test: Test::IsNull(value),
+        into: Val::seam_from_register(target_register),
     });
-    let label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: label,
-    });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: target_register,
-    });
-    program.preassign_label_to_next_insn(label);
     Ok(target_register)
 }
 
@@ -3298,22 +3295,17 @@ fn translate_not_null_expr(
     let ast::Expr::NotNull(expr) = expr else {
         unreachable!("translate_not_null_expr expects Expr::NotNull");
     };
-    let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, expr, reg, resolver)?;
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: target_register,
+    let mut cx = Scope::new(program);
+    let value = cx.run(Eval {
+        expr,
+        tables: referenced_tables,
+        resolver,
+        hoist: Hoist::Allowed,
+    })?;
+    cx.run(TruthOf {
+        test: Test::IsNotNull(value),
+        into: Val::seam_from_register(target_register),
     });
-    let label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg,
-        target_pc: label,
-    });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: target_register,
-    });
-    program.preassign_label_to_next_insn(label);
     Ok(target_register)
 }
 
