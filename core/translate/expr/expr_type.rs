@@ -1363,7 +1363,11 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             ast::Expr::Literal(ast::Literal::String(text)) => {
                 OperandType::StringLiteral(super::sanitize_string(text))
             }
-            _ => OperandType::Untyped,
+            // Only a string literal itself takes its type from where it is
+            // used. A CASE, a subquery, a column of a VALUES list or an array
+            // whose values are string literals holds their text, and
+            // PostgreSQL resolves such an expression to text too.
+            _ => engine(EngineType::Text),
         },
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } => registered(&type_def.name),
