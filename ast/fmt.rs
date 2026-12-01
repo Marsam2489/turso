@@ -696,7 +696,7 @@ impl WriteSql for Stmt {
                     s.keyword("NOT")?;
                     s.keyword("EXISTS")?;
                 }
-                s.text(type_name)?;
+                type_name.write_sql(s, context)?;
                 match body {
                     CreateTypeBody::Struct(fields) => {
                         s.keyword("AS")?;
@@ -781,7 +781,7 @@ impl WriteSql for Stmt {
                     s.keyword("NOT")?;
                     s.keyword("EXISTS")?;
                 }
-                s.text(domain_name)?;
+                domain_name.write_sql(s, context)?;
                 s.keyword("AS")?;
                 s.text(base_type)?;
                 if let Some(ref def) = default {
@@ -795,7 +795,7 @@ impl WriteSql for Stmt {
                 for c in constraints {
                     if let Some(ref name) = c.name {
                         s.keyword("CONSTRAINT")?;
-                        s.text(name)?;
+                        name.write_sql(s, context)?;
                     }
                     s.keyword("CHECK")?;
                     s.punct("(")?;
@@ -814,7 +814,7 @@ impl WriteSql for Stmt {
                     s.keyword("IF")?;
                     s.keyword("EXISTS")?;
                 }
-                s.text(type_name)?;
+                type_name.write_sql(s, context)?;
                 Ok(())
             }
             Self::CreateSequence {
@@ -923,7 +923,7 @@ impl WriteSql for Stmt {
                     s.keyword("IF")?;
                     s.keyword("EXISTS")?;
                 }
-                s.text(domain_name)?;
+                domain_name.write_sql(s, context)?;
                 Ok(())
             }
         }

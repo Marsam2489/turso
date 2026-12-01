@@ -5098,11 +5098,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.parse_if_not_exists()?;
 
         // Parse type name
-        let name_tok = self.eat()?;
-        let type_name = match name_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-            _ => return Err(Error::ParseError("expected type name".to_owned())),
-        };
+        let type_name = self.parse_nm()?;
 
         // Check for AS STRUCT/UNION syntax
         if let Some(tok) = self.peek()? {
@@ -5347,11 +5343,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.parse_if_not_exists()?;
 
         // Parse domain name
-        let name_tok = self.eat()?;
-        let domain_name = match name_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-            _ => return Err(Error::ParseError("expected domain name".to_owned())),
-        };
+        let domain_name = self.parse_nm()?;
 
         // Eat AS keyword
         eat_expect!(self, TK_AS);
@@ -5411,11 +5403,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(tok) if tok.token_type == TK_CONSTRAINT => {
                     eat_assert!(self, TK_CONSTRAINT);
-                    let cname_tok = self.eat()?;
-                    let cname = match cname_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
-                        _ => return Err(Error::ParseError("expected constraint name".to_owned())),
-                    };
+                    let cname = self.parse_nm()?;
                     eat_expect!(self, TK_CHECK);
                     eat_expect!(self, TK_LP);
                     let check_expr = self.parse_expr(0)?;
@@ -5588,11 +5576,7 @@ impl<'a> Parser<'a> {
             TK_TYPE => {
                 eat_assert!(self, TK_TYPE);
                 let if_exists = self.parse_if_exists()?;
-                let name_tok = self.eat()?;
-                let type_name = match name_tok {
-                    Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-                    _ => return Err(Error::ParseError("expected type name".to_owned())),
-                };
+                let type_name = self.parse_nm()?;
                 Ok(Stmt::DropType {
                     if_exists,
                     type_name,
@@ -5601,11 +5585,7 @@ impl<'a> Parser<'a> {
             TK_ID if tok.to_utf8().eq_ignore_ascii_case("DOMAIN") => {
                 eat_assert!(self, TK_ID);
                 let if_exists = self.parse_if_exists()?;
-                let name_tok = self.eat()?;
-                let domain_name = match name_tok {
-                    Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-                    _ => return Err(Error::ParseError("expected domain name".to_owned())),
-                };
+                let domain_name = self.parse_nm()?;
                 Ok(Stmt::DropDomain {
                     if_exists,
                     domain_name,
@@ -13688,7 +13668,7 @@ mod tests {
             type_name, body, ..
         }) = cmd
         {
-            assert_eq!(type_name, "point");
+            assert_eq!(type_name.as_str(), "point");
             match body {
                 CreateTypeBody::Struct(fields) => {
                     assert_eq!(fields.len(), 2);
@@ -13710,7 +13690,7 @@ mod tests {
             type_name, body, ..
         }) = cmd
         {
-            assert_eq!(type_name, "platform");
+            assert_eq!(type_name.as_str(), "platform");
             match body {
                 CreateTypeBody::Union(fields) => {
                     assert_eq!(fields.len(), 2);
