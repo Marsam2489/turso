@@ -312,6 +312,10 @@ impl Dialect for PostgresDialect {
         crate::operators::choose_operator(op, &operands())
     }
 
+    fn core_checks_check_constraint_types(&self) -> bool {
+        false
+    }
+
     fn choose_function(
         &self,
         name: &str,

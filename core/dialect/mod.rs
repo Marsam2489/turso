@@ -724,6 +724,16 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(OperatorChoice::LeftToTheEngine)
     }
 
+    /// Whether core compares the types of the two sides of each comparison in
+    /// a CHECK constraint of a STRICT table when it creates the table, and
+    /// refuses a mismatch such as a text column against an integer. A dialect
+    /// that resolves each operator from the types of its operands
+    /// ([Dialect::choose_operator]) answers false: its own rules refuse the
+    /// operators that have no row, and cast the operands that have one.
+    fn core_checks_check_constraint_types(&self) -> bool {
+        true
+    }
+
     /// Chooses how the call of function `name` runs, from the types of its
     /// arguments. `args` gives the types, and is only called by a dialect that
     /// needs them. An error refuses the call. A function that the dialect does

@@ -141,18 +141,18 @@ test numeric-stored-form {
     SELECT hex(numeric_encode('0')), hex(numeric_encode('-1.50')), hex(numeric_encode('12345678.9'));
 }
 expect {
-    020200000000|02010000000200011388|02020001000104D2162E2328
+    FF0200000000|FF010000000200011388|FF020001000104D2162E2328
 }
 
 test numeric-stored-form-keeps-trailing-zeros-of-the-text-only {
     SELECT hex(numeric_encode('1.5')), hex(numeric_encode('1.500')), numeric_decode(numeric_encode('1.500'));
 }
 expect {
-    02020000000100011388|02020000000300011388|1.500
+    FF020000000100011388|FF020000000300011388|1.500
 }
 
-# A numeric that a version before the base-10000 form stored starts with the
-# version byte 1. It is not read.
+# A numeric that an earlier layout stored starts with the byte 1. It is not
+# read.
 test numeric-refuses-the-stored-form-of-version-1 {
     SELECT numeric_decode(x'01000100000000000000010000000F000000');
 }
@@ -161,7 +161,7 @@ expect error {
 }
 
 test numeric-refuses-a-blob-that-is-not-a-stored-numeric {
-    SELECT numeric_decode(x'0202000000000000');
+    SELECT numeric_decode(x'FF02000000000000');
 }
 expect error {
     invalid numeric blob

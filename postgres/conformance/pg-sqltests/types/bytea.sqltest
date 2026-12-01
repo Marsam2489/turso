@@ -426,7 +426,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "operator:bytea = bytea"
 test bytea-check-reads-a-literal-as-bytea {
     CREATE TABLE c (b bytea CHECK (b = '\x6162'));
     INSERT INTO c VALUES ('\x6162');
@@ -435,8 +434,6 @@ test bytea-check-reads-a-literal-as-bytea {
 expect {
     \x6162
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 @compat-gap "operator:bytea || bytea"
 test bytea-default-reads-a-literal-as-bytea {

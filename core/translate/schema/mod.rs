@@ -770,7 +770,7 @@ fn validate(
         // In STRICT tables, validate that CHECK constraint comparisons have
         // compatible types. This catches type mismatches at CREATE TABLE time
         // rather than producing wrong results at INSERT/UPDATE time.
-        if is_strict {
+        if is_strict && resolver.dialect.core_checks_check_constraint_types() {
             let col_refs: Vec<&ast::ColumnDefinition> = columns.iter().collect();
             for col in columns {
                 for constraint in &col.constraints {
