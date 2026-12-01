@@ -3339,6 +3339,7 @@ mod tests {
             name: Ident::new("sqlite_autoindex_test_table_1".to_string()),
             table_name: "test_table".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "id",
                 0,
@@ -3437,6 +3438,7 @@ mod tests {
             name: Ident::new("index1".to_string()),
             table_name: "table1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "id",
                 0,
@@ -3580,6 +3582,7 @@ mod tests {
                 let index = Arc::new(Index {
                     name: Ident::new(index_name),
                     where_clause: None,
+                    prefilter: None,
                     table_name: table_name.to_string(),
                     columns: crate::alloc::vec![IndexColumn::new(
                         "id",
@@ -3604,6 +3607,7 @@ mod tests {
             name: Ident::new("orders_customer_id_idx".to_string()),
             table_name: "orders".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "customer_id",
                 1,
@@ -3621,6 +3625,7 @@ mod tests {
             name: Ident::new("order_items_order_id_idx".to_string()),
             table_name: "order_items".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "order_id",
                 1,
@@ -4136,6 +4141,7 @@ mod tests {
             name: Ident::new("idx_xy".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![
                 IndexColumn::new("x", 0, crate::translate::collate::CollationSeq::BINARY),
                 IndexColumn::new("y", 1, crate::translate::collate::CollationSeq::BINARY),
@@ -4241,6 +4247,7 @@ mod tests {
             name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![
                 IndexColumn::new("c1", 0, crate::translate::collate::CollationSeq::BINARY),
                 IndexColumn::new("c2", 1, crate::translate::collate::CollationSeq::BINARY),
@@ -4365,6 +4372,7 @@ mod tests {
             name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: IndexColumn::new_many(vec!["c1", "c2", "c3"]),
             root_page: 2,
             ephemeral: false,
@@ -4551,6 +4559,7 @@ mod tests {
             name: Ident::new(name.to_string()),
             table_name: table_name.to_string(),
             where_clause: None,
+            prefilter: None,
             columns: columns
                 .iter()
                 .map(|(name, pos_in_table)| {
@@ -4710,6 +4719,7 @@ mod tests {
             name: Ident::new("idx_t2_a".to_string()),
             table_name: "t2".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "a",
                 0,
