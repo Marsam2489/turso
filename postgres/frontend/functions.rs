@@ -1765,7 +1765,7 @@ struct JsonArrayLayout {
 }
 
 /// How an array element is written as JSON, which depends on its type.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonElement {
     /// `true` or `false`.
     Boolean,
@@ -1825,6 +1825,16 @@ fn write_json_array_level(
         if i > 0 {
             json.push_str(separator);
         }
+        // A numeric is a stored numeric in an array, which is read as its text.
+        let numeric_text = match element {
+            Value::Blob(stored) if layout.element == JsonElement::Number => {
+                turso_core::stored_numeric_text(stored)
+                    .ok()
+                    .map(Value::build_text)
+            }
+            _ => None,
+        };
+        let element = numeric_text.as_ref().unwrap_or(element);
         let inner_level = level < layout.dimensions
             || (matches!(element, Value::Blob(_)) && !matches!(layout.element, JsonElement::Bytea));
         match element {

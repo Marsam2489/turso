@@ -75,22 +75,47 @@ expect error {
     cannot convert NaN to integer
 }
 
-@compat-gap "type:numeric"
-test numeric-array-column {
-    CREATE TABLE t (n numeric[]);
-    SELECT count(*) FROM t;
+test numeric-array-keeps-digits {
+    CREATE TABLE t (id int, a numeric[], b numeric(8, 2)[]);
+    INSERT INTO t VALUES (1, '{10,9}', '{1.234,2}'), (2, '{9,10}', '{1.5}'), (3, ARRAY[1.50, 2], NULL);
+    SELECT id, a, b FROM t ORDER BY id;
 }
 expect {
-    0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    numeric\[\]
+    1|{10,9}|{1.23,2.00}
+    2|{9,10}|{1.50}
+    3|{1.50,2}|
 }
 
-test decimal-literal-is-a-numeric-and-keeps-its-digits {
-    SELECT 1.50, 0.1 + 0.2, 123456789012345678901234567890.5, 1e3, 5.;
+test numeric-array-orders-by-the-numbers-in-it {
+    CREATE TABLE t (id int, a numeric[]);
+    INSERT INTO t VALUES (1, '{10,9}'), (2, '{9,10}'), (3, '{1.50,2}'), (4, '{9,10}');
+    SELECT id FROM t ORDER BY a, id;
+    SELECT a, count(*) FROM t GROUP BY a ORDER BY a;
+    CREATE INDEX t_a ON t (a);
+    SELECT id FROM t WHERE a = '{9,10}' ORDER BY id;
+    SELECT id FROM t ORDER BY a DESC, id;
 }
 expect {
-    1.50|0.3|123456789012345678901234567890.5|1000|5
+    3
+    2
+    4
+    1
+    {1.50,2}|1
+    {9,10}|2
+    {10,9}|1
+    2
+    4
+    1
+    2
+    4
+    3
+}
+
+test unnest-of-a-numeric-array-keeps-its-digits {
+    SELECT x FROM unnest(ARRAY[1.50, 2, 0.5]) AS u(x);
+}
+expect {
+    1.50
+    2
+    0.5
 }

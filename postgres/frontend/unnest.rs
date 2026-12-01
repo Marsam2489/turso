@@ -133,6 +133,10 @@ fn flattened_elements(array: &Value) -> Result<Vec<Value>> {
         .into_iter()];
     while let Some(values) = pending.last_mut() {
         match values.next() {
+            // FIXME(registered-types): The elements of an array have no type here, so a blob that is a stored numeric is taken for a numeric, and written as the text of its output. A blob element that holds the bytes of a stored numeric, such as a bytea, is read as a numeric too. An array that carries the type of its elements replaces this.
+            Some(Value::Blob(blob)) if turso_core::stored_numeric_text(&blob).is_ok() => {
+                elements.push(Value::build_text(turso_core::stored_numeric_text(&blob)?));
+            }
             Some(Value::Blob(blob)) => {
                 let nested = array_values_from_any(&Value::Blob(blob)).ok_or_else(|| {
                     LimboError::InvalidArgument("invalid nested array in unnest".into())

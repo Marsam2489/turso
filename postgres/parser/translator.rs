@@ -8257,8 +8257,7 @@ fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<Strin
 }
 
 /// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type and of numeric, whose elements core cannot
-/// order. `_name` is PostgreSQL's name for the array of
+/// of every date and time type. `_name` is PostgreSQL's name for the array of
 /// `name`. The names are compared without regard to case, so a quoted `"DATE"`
 /// is refused too, although PostgreSQL would not find a type of that name.
 fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), ParseError> {
@@ -8277,13 +8276,8 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         None => (name, array_dimensions > 0),
     };
     let element = element.to_ascii_lowercase();
-    let is_supported = match element.as_str() {
-        "numeric" | "decimal" => !is_array,
-        _ => {
-            !DATETIME_TYPES.contains(&element.as_str())
-                || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
-        }
-    };
+    let is_supported = !DATETIME_TYPES.contains(&element.as_str())
+        || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()));
     if is_supported {
         return Ok(());
     }
