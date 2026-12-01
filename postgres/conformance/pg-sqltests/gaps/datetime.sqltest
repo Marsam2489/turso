@@ -221,7 +221,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:prepare"
 test prepare-timestamptz-parameter {
     CREATE TABLE t (id int, created_at timestamptz);
     PREPARE ins(int, timestamptz) AS INSERT INTO t VALUES ($1, $2);
@@ -231,8 +230,6 @@ test prepare-timestamptz-parameter {
 expect {
     1|2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "type:timestamptz"
 test default-now-string {

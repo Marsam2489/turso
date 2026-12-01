@@ -135,7 +135,7 @@ fn boxed(node: &mut Option<Box<Node>>) -> impl Iterator<Item = &mut Node> {
 }
 
 /// The text pg_query prints for `expr`.
-fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
+pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
     use pg_query::protobuf::{LimitOption, ResTarget, SetOperation};
 
     let select = NodeEnum::SelectStmt(Box::new(SelectStmt {

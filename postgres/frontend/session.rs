@@ -475,6 +475,31 @@ enum Translation<'a> {
     Translated(Box<TranslatedStatement<'a>>),
 }
 
+impl Translation<'_> {
+    /// The translation without a borrow of the text of the statement.
+    fn into_owned(self) -> Translation<'static> {
+        match self {
+            Translation::Prepared(stmt) => Translation::Prepared(stmt),
+            Translation::Translated(stmt) => {
+                let TranslatedStatement {
+                    translated,
+                    sql,
+                    result_kind,
+                    marks_query_start,
+                    enum_labels,
+                } = *stmt;
+                Translation::Translated(Box::new(TranslatedStatement {
+                    translated,
+                    sql: Cow::Owned(sql.into_owned()),
+                    result_kind,
+                    marks_query_start,
+                    enum_labels,
+                }))
+            }
+        }
+    }
+}
+
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
     translated: TranslateResult,
@@ -501,6 +526,16 @@ fn translate_statement<'a>(
     reject_sqlite_catalog_access(sql)?;
 
     let parse_result = turso_pg_parser::parse(sql).map_err(crate::error::sql_parse_error)?;
+
+    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?
+    {
+        let bound = session_state(&pg_conn.conn)?
+            .prepared(&execute.name)
+            .and_then(|prepared| turso_pg_parser::prepared::bind_prepared(&prepared, &execute.args))
+            .map_err(|e| translation_error(&pg_conn.conn, e))?;
+        return Ok(translate_statement(pg_conn, &bound)?.into_owned());
+    }
 
     // In an aborted transaction block PostgreSQL accepts only the statements
     // that end it and rejects everything else with 25P02.
@@ -1232,6 +1267,22 @@ impl DeferredOperation {
                     }
                     FrontendStmt::DiscardAll => {
                         discard_all(conn)?;
+                        return Ok(None);
+                    }
+                    FrontendStmt::Prepare(stmt) => {
+                        session_state(conn)?
+                            .prepare(stmt.clone())
+                            .map_err(|e| translation_error(conn, e))?;
+                        return Ok(None);
+                    }
+                    FrontendStmt::Deallocate(stmt) => {
+                        let state = session_state(conn)?;
+                        match &stmt.name {
+                            Some(name) => state
+                                .deallocate(name)
+                                .map_err(|e| translation_error(conn, e))?,
+                            None => state.deallocate_all(),
+                        }
                         return Ok(None);
                     }
                     FrontendStmt::CreateSchema(stmt) => {
@@ -1990,7 +2041,9 @@ fn try_prepare_special(
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
-        | FrontendStmt::Grant(_)) => crate::Statement::with_deferred(
+        | FrontendStmt::Grant(_)
+        | FrontendStmt::Prepare(_)
+        | FrontendStmt::Deallocate(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
             DeferredExecution::new(pg_conn, DeferredOperation::Frontend(stmt)),
         ),
@@ -2069,6 +2122,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         | FrontendStmt::Show(_)
         | FrontendStmt::ResetAll
         | FrontendStmt::DiscardAll
+        | FrontendStmt::Prepare(_)
+        | FrontendStmt::Deallocate(_)
         | FrontendStmt::CopyTo(_) => return Ok(()),
         // Who may grant or revoke on each table is decided from its stored
         // privileges when the engine's GRANT or REVOKE runs.
@@ -2300,6 +2355,7 @@ fn discard_all(conn: &Connection) -> Result<()> {
     reset_all_settings(conn)?;
     conn.clear_sequence_currvals();
     set_role(conn, None, SettingScope::Session)?;
+    session_state(conn)?.deallocate_all();
     Ok(())
 }
 

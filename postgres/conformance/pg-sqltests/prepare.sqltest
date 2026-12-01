@@ -1,0 +1,142 @@
+# SQL-level PREPARE, EXECUTE and DEALLOCATE.
+
+@database :memory:
+
+setup people {
+    CREATE TABLE people (id int PRIMARY KEY, name text);
+    INSERT INTO people VALUES (1, 'ada'), (2, 'grace'), (3, 'alan');
+}
+
+@setup people
+test execute-runs-a-prepared-query-with-its-parameters {
+    PREPARE by_id(int) AS SELECT name FROM people WHERE id = $1;
+    EXECUTE by_id(2);
+}
+expect {
+    grace
+}
+
+@setup people
+test execute-reads-each-parameter-as-the-type-prepare-gave {
+    PREPARE two(text, int) AS SELECT name, id FROM people WHERE name = $1 OR id = $2 ORDER BY id;
+    EXECUTE two('ada', 3);
+}
+expect {
+    ada|1
+    alan|3
+}
+
+@setup people
+test a-string-argument-is-read-as-the-oid-of-the-prepared-type {
+    PREPARE by_oid(pg_catalog.oid) AS SELECT count(*) FROM people WHERE id = $1;
+    EXECUTE by_oid('2');
+}
+expect {
+    1
+}
+
+@setup people
+test a-parameter-can-be-used-twice {
+    PREPARE twice(int) AS SELECT $1 + $1;
+    EXECUTE twice(21);
+}
+expect {
+    42
+}
+
+@setup people
+test execute-of-a-prepared-insert-changes-the-table {
+    PREPARE add(int, text) AS INSERT INTO people VALUES ($1, $2);
+    EXECUTE add(4, 'edsger');
+    SELECT name FROM people WHERE id = 4;
+}
+expect {
+    edsger
+}
+
+@setup people
+test prepare-with-a-name-that-is-taken-fails {
+    PREPARE q(int) AS SELECT $1;
+    PREPARE q(int) AS SELECT $1;
+}
+@sqlstate 42P05
+expect error {
+    prepared statement "q" already exists
+}
+
+test execute-of-a-name-that-was-never-prepared-fails {
+    EXECUTE nothing;
+}
+@sqlstate 26000
+expect error {
+    prepared statement "nothing" does not exist
+}
+
+test execute-with-the-wrong-number-of-parameters-fails {
+    PREPARE q(int, int) AS SELECT $1 + $2;
+    EXECUTE q(1);
+}
+@sqlstate 42601
+expect error {
+    wrong number of parameters for prepared statement "q"
+}
+
+test deallocate-forgets-a-prepared-statement {
+    PREPARE q(int) AS SELECT $1;
+    DEALLOCATE q;
+    EXECUTE q(1);
+}
+@sqlstate 26000
+expect error {
+    prepared statement "q" does not exist
+}
+
+test deallocate-of-a-name-that-was-never-prepared-fails {
+    DEALLOCATE nothing;
+}
+@sqlstate 26000
+expect error {
+    prepared statement "nothing" does not exist
+}
+
+test deallocate-all-forgets-every-prepared-statement {
+    PREPARE a(int) AS SELECT $1;
+    PREPARE b(int) AS SELECT $1;
+    DEALLOCATE ALL;
+    PREPARE a(int) AS SELECT $1 + 1;
+    EXECUTE a(1);
+}
+expect {
+    2
+}
+
+test a-name-can-be-prepared-again-after-deallocate {
+    PREPARE q(int) AS SELECT $1;
+    DEALLOCATE PREPARE q;
+    PREPARE q(int) AS SELECT $1 * 2;
+    EXECUTE q(4);
+}
+expect {
+    8
+}
+
+test discard-all-forgets-the-prepared-statements {
+    PREPARE q(int) AS SELECT $1;
+    DISCARD ALL;
+    EXECUTE q(1);
+}
+@sqlstate 26000
+expect error {
+    prepared statement "q" does not exist
+}
+
+@compat-gap "syntax:prepare"
+test prepare-with-a-parameter-whose-type-is-not-written {
+    PREPARE q AS SELECT $1::int + 1;
+    EXECUTE q(1);
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
