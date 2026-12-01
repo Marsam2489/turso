@@ -10,6 +10,7 @@ mod float;
 mod float_operators;
 mod integer;
 mod integer_operators;
+mod numeric_operators;
 mod oid;
 mod oid_alias;
 mod regclass;
@@ -22,6 +23,7 @@ pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use numeric_operators::register_numeric_operator_functions;
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
@@ -32,7 +34,7 @@ use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
 use std::sync::Arc;
 use turso_core::schema::{RelationKind, SchemaBuilder};
-use turso_core::types::{TextInput, Type};
+use turso_core::types::{NumericType, TextInput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
@@ -136,6 +138,12 @@ pub(crate) trait RegisteredType: Type {
     fn format_name(&self) -> FormatName;
 }
 
+impl RegisteredType for NumericType {
+    fn format_name(&self) -> FormatName {
+        FormatName::Numeric
+    }
+}
+
 /// How tursopg has a built-in type.
 pub(crate) enum Support {
     /// The frontend registers the type in the schema, in place of the type
@@ -214,8 +222,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
     (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp without time zone")), InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamptz: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamptz type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
     (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp with time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): numeric with a precision is the type that core registers, and without one it is the REAL of the engine, which does not keep all its digits. A numeric type registered in the frontend, with its INPUT, replaces this.
-    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::NotRegistered(FormatName::Numeric), InformationSchemaFacts::Numeric),
+    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType::POSTGRES), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),

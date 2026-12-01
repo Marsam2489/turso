@@ -58,6 +58,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
     let options = crate::pg_type::register_integer_operator_functions(options);
     let options = crate::pg_type::register_float_operator_functions(options);
+    let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     options
         .extension_function(
