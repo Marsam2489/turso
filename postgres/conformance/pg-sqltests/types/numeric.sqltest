@@ -119,3 +119,17 @@ expect {
     2
     0.5
 }
+
+test unnest-and-array-to-json-of-a-two-dimensional-numeric-array {
+    CREATE TABLE t (a numeric[][]);
+    INSERT INTO t VALUES (ARRAY[[1.50, 2], [3, 4.0]]);
+    SELECT x FROM t, unnest(a) AS u(x);
+    SELECT array_to_json(a) FROM t;
+}
+expect {
+    1.50
+    2
+    3
+    4.0
+    [[1.50,2],[3,4.0]]
+}

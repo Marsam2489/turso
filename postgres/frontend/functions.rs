@@ -72,6 +72,15 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
         )
         .extension_function(
             pg_scalar_function(
+                turso_pg_parser::UNNEST_ARGUMENT_FUNCTION,
+                FunctionArity::Exact(1),
+                true,
+                |_, args| exec_unnest_argument(args),
+            )
+            .receiving_argument_types(),
+        )
+        .extension_function(
+            pg_scalar_function(
                 "date_trunc",
                 FunctionArity::OneOf(&[2, 3]),
                 true,
@@ -1758,6 +1767,38 @@ fn exec_array_to_json(args: &[Register]) -> Result<Option<Json>> {
     Ok(Some(Json(json)))
 }
 
+/// The array that `unnest` reads, with the elements of a numeric array written
+/// as the text of their numeric. The type of the argument says that the
+/// elements are numerics and how many levels the array has, so no element is
+/// guessed to be an array or a numeric from its bytes.
+fn exec_unnest_argument(args: &[Register]) -> Result<Value> {
+    let array = args[0].get_value();
+    let array_type = args[1].get_value().to_string();
+    let element_type = array_type.trim_end_matches("[]");
+    let dimensions = (array_type.len() - element_type.len()) / 2;
+    if element_type != "numeric" || dimensions == 0 || !matches!(array, Value::Blob(_)) {
+        return Ok(array.clone());
+    }
+    numeric_array_as_text(array, dimensions)
+}
+
+/// `array` with the numeric elements at depth `dimensions` as text.
+fn numeric_array_as_text(array: &Value, dimensions: usize) -> Result<Value> {
+    let Value::Blob(blob) = array else {
+        return Ok(array.clone());
+    };
+    let mut decoded = turso_core::ArrayValue::decode(blob)?;
+    for element in &mut decoded.elements {
+        *element = match (dimensions, &*element) {
+            (_, Value::Null) => Value::Null,
+            (1, Value::Blob(stored)) => Value::build_text(turso_core::stored_numeric_text(stored)?),
+            (1, other) => other.clone(),
+            (_, nested) => numeric_array_as_text(nested, dimensions - 1)?,
+        };
+    }
+    decoded.encode()
+}
+
 struct JsonArrayLayout {
     element: JsonElement,
     /// The number of array levels, or 0 when the argument's type doesn't say.
@@ -1836,8 +1877,11 @@ fn write_json_array_level(
             _ => None,
         };
         let element = numeric_text.as_ref().unwrap_or(element);
-        let inner_level = level < layout.dimensions
-            || (matches!(element, Value::Blob(_)) && !matches!(layout.element, JsonElement::Bytea));
+        let inner_level = if layout.dimensions > 0 {
+            level < layout.dimensions
+        } else {
+            matches!(element, Value::Blob(_)) && !matches!(layout.element, JsonElement::Bytea)
+        };
         match element {
             Value::Null => json.push_str("null"),
             // Only the outermost level gets line feeds, as in PostgreSQL.

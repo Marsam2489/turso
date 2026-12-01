@@ -6403,6 +6403,15 @@ fn translate_rewritten_function(
             ast::ResultColumn::Expr(Box::new(source), Some(ast::As::Elided(exact_name(name))))
         })
         .collect();
+    // Each array that unnest reads is passed through a function that gets the
+    // type of the array, so that the elements are written by their type.
+    let args = if function.name == "unnest" {
+        args.into_iter()
+            .map(|array| Box::new(function_call(crate::UNNEST_ARGUMENT_FUNCTION, vec![*array])))
+            .collect()
+    } else {
+        args
+    };
     Ok(ast::SelectTable::Select {
         select: function_select(
             ast::QualifiedName::fullname(exact_name("main"), exact_name(function.engine_name)),
@@ -11191,7 +11200,11 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
 }
 
 /// tursopg functions that PostgreSQL does not have, so user SQL cannot call them.
-const FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS: &[&str] = &["int8_out_of_range", "pg_cast"];
+const FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS: &[&str] = &[
+    "int8_out_of_range",
+    "pg_cast",
+    crate::UNNEST_ARGUMENT_FUNCTION,
+];
 
 // FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). It matches the names without regard to case, so it accepts `COLLATE C`, which PostgreSQL folds to "c" and refuses. A lookup in a pg_collation table replaces this.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {

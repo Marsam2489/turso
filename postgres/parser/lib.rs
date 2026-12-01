@@ -19,6 +19,10 @@ mod type_name;
 /// timestamp and the interval's months, days and microseconds.
 pub const TIMESTAMP_PLUS_INTERVAL_FUNCTION: &str = "pg_timestamp_plus_interval";
 
+/// The function that every array argument of `unnest` in FROM goes through. It
+/// gets the type of the array, which the table function does not.
+pub const UNNEST_ARGUMENT_FUNCTION: &str = "pg_unnest_arg";
+
 pub use pg_query_error::PgQueryError;
 
 mod pg_query_error {
