@@ -281,7 +281,7 @@ mod tests {
             vec![Value::from_blob(crate::alloc::vec![0x00])],
             vec![Value::from_blob(crate::alloc::vec![0x01, 0x00])],
             vec![Value::from_blob(crate::alloc::vec![
-                0x02, 0x02, 0, 0, 0, 0, 0, 0
+                0xFF, 0x02, 0, 0, 0, 0, 0, 0
             ])],
         ]
     }

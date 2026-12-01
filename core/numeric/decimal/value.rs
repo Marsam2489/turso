@@ -13,7 +13,10 @@ pub(super) const DSCALE_MAX: i32 = 16_383;
 const WEIGHT_MAX: i32 = i16::MAX as i32;
 const WEIGHT_MIN: i32 = i16::MIN as i32;
 
-const BLOB_VERSION: u8 = 0x02;
+/// The first byte of the stored form. An array record starts with the size of
+/// its header, a varint, and 0xFF starts a varint of 9 bytes that no header
+/// has, so a stored numeric is never read as an array.
+const BLOB_VERSION: u8 = 0xFF;
 const BLOB_HEADER_LEN: usize = 6;
 
 /// The class of a numeric value. The number of each class is the class byte
@@ -292,7 +295,7 @@ impl Decimal {
         }
     }
 
-    /// The stored form: the version byte 2, the class byte, the weight as a
+    /// The stored form: the byte 0xFF, the class byte, the weight as a
     /// big-endian i16, the dscale as a big-endian u16, then each digit as a
     /// big-endian u16.
     pub(crate) fn to_blob(&self) -> ValueBlob {
@@ -817,19 +820,19 @@ mod tests {
     #[test]
     fn stored_form_is_the_documented_one() {
         for (text, blob) in [
-            ("0", vec![2, 2, 0, 0, 0, 0]),
-            ("0.00", vec![2, 2, 0, 0, 0, 2]),
-            ("1", vec![2, 2, 0, 0, 0, 0, 0, 1]),
-            ("-1.50", vec![2, 1, 0, 0, 0, 2, 0, 1, 0x13, 0x88]),
-            ("10000", vec![2, 2, 0, 1, 0, 0, 0, 1]),
-            ("0.0001", vec![2, 2, 0xff, 0xff, 0, 4, 0, 1]),
+            ("0", vec![0xFF, 2, 0, 0, 0, 0]),
+            ("0.00", vec![0xFF, 2, 0, 0, 0, 2]),
+            ("1", vec![0xFF, 2, 0, 0, 0, 0, 0, 1]),
+            ("-1.50", vec![0xFF, 1, 0, 0, 0, 2, 0, 1, 0x13, 0x88]),
+            ("10000", vec![0xFF, 2, 0, 1, 0, 0, 0, 1]),
+            ("0.0001", vec![0xFF, 2, 0xff, 0xff, 0, 4, 0, 1]),
             (
                 "12345678.9",
-                vec![2, 2, 0, 1, 0, 1, 0x04, 0xd2, 0x16, 0x2e, 0x23, 0x28],
+                vec![0xFF, 2, 0, 1, 0, 1, 0x04, 0xd2, 0x16, 0x2e, 0x23, 0x28],
             ),
-            ("NaN", vec![2, 4, 0, 0, 0, 0]),
-            ("Infinity", vec![2, 3, 0, 0, 0, 0]),
-            ("-Infinity", vec![2, 0, 0, 0, 0, 0]),
+            ("NaN", vec![0xFF, 4, 0, 0, 0, 0]),
+            ("Infinity", vec![0xFF, 3, 0, 0, 0, 0]),
+            ("-Infinity", vec![0xFF, 0, 0, 0, 0, 0]),
         ] {
             let value = decimal(text);
             assert_eq!(value.to_blob().to_vec(), blob, "{text}");
@@ -865,25 +868,44 @@ mod tests {
         );
         for blob in [
             vec![],
-            vec![2],
-            vec![2, 2, 0, 0, 0],
-            vec![2, 5, 0, 0, 0, 0],
-            vec![2, 2, 0, 0, 0, 0, 1],
-            vec![2, 4, 0, 0, 0, 0, 0, 1],
-            vec![2, 3, 0, 1, 0, 0],
-            vec![2, 2, 0, 0, 0x40, 0],
-            vec![2, 2, 0, 1, 0, 0],
-            vec![2, 1, 0, 0, 0, 0],
-            vec![2, 2, 0, 0, 0, 0, 0x27, 0x10],
-            vec![2, 2, 0, 0, 0, 0, 0, 0, 0, 1],
-            vec![2, 2, 0, 0, 0, 0, 0, 1, 0, 0],
-            vec![2, 2, 0, 0, 0, 0, 0, 1, 0x13, 0x88],
-            vec![2, 2, 0xff, 0xff, 0, 3, 0, 1],
+            vec![0xFF],
+            vec![0xFF, 2, 0, 0, 0],
+            vec![0xFF, 5, 0, 0, 0, 0],
+            vec![0xFF, 2, 0, 0, 0, 0, 1],
+            vec![0xFF, 4, 0, 0, 0, 0, 0, 1],
+            vec![0xFF, 3, 0, 1, 0, 0],
+            vec![0xFF, 2, 0, 0, 0x40, 0],
+            vec![0xFF, 2, 0, 1, 0, 0],
+            vec![0xFF, 1, 0, 0, 0, 0],
+            vec![0xFF, 2, 0, 0, 0, 0, 0x27, 0x10],
+            vec![0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 1],
+            vec![0xFF, 2, 0, 0, 0, 0, 0, 1, 0, 0],
+            vec![0xFF, 2, 0, 0, 0, 0, 0, 1, 0x13, 0x88],
+            vec![0xFF, 2, 0xff, 0xff, 0, 3, 0, 1],
         ] {
             let error = Decimal::from_blob(&blob).unwrap_err().to_string();
             assert!(
                 error.starts_with("invalid numeric blob"),
                 "{blob:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_numeric_is_never_an_array_record() {
+        for text in [
+            "0",
+            "1",
+            "-1.50",
+            "12345678.9",
+            "NaN",
+            "-Infinity",
+            "1e1000",
+        ] {
+            let blob = decimal(text).to_blob();
+            assert!(
+                crate::vdbe::array_value::ArrayValue::decode(&blob).is_err(),
+                "{text}"
             );
         }
     }
