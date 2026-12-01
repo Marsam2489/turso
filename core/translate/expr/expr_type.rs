@@ -1358,6 +1358,12 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         ty,
         array_dimensions: dimensions,
     };
+    // A parameter and the result of most functions are values of any type,
+    // but only a parameter takes its type from where it is used.
+    let any = || match without_wrappers(expr) {
+        ast::Expr::Variable(_) => OperandType::Untyped,
+        _ => OperandType::UntypedResult,
+    };
     match element {
         ExprType::Untyped => match without_wrappers(expr) {
             ast::Expr::Literal(ast::Literal::String(text)) => {
@@ -1369,7 +1375,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             // PostgreSQL resolves such an expression to text too.
             _ => engine(EngineType::Text),
         },
-        ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        ExprType::Builtin(BuiltinType::Any) => any(),
         ExprType::Custom { type_def, .. } => registered(&type_def.name),
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => registered(&type_def.name),
@@ -1383,7 +1389,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
                 BuiltinType::Numeric => EngineType::Number,
                 BuiltinType::Text => EngineType::Text,
                 BuiltinType::Blob => EngineType::Blob,
-                BuiltinType::Any => return OperandType::Untyped,
+                BuiltinType::Any => return any(),
             })
         }
         _ => OperandType::Unnamed,
