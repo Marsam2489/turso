@@ -502,6 +502,10 @@ pub struct TypeDef {
     /// OUTPUT of the type (see `Type::output`). None for a domain, a user
     /// type and a STRUCT or UNION.
     pub output: Option<crate::types::TextOutput>,
+    /// Whether the type may be named without its parameters (see
+    /// `Type::params_optional`). False for a domain, a user type and a STRUCT
+    /// or UNION.
+    pub params_optional: bool,
     /// Whether a PRIMARY KEY of one column of the type is the rowid of its
     /// table (see `Type::can_be_rowid_alias`). False for a domain, a user
     /// type and a STRUCT or UNION.
@@ -855,6 +859,7 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
+                    params_optional: false,
                     can_be_rowid_alias: false,
                     array_element: None,
                     sql,
@@ -895,6 +900,7 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
+                    params_optional: false,
                     can_be_rowid_alias: false,
                     array_element: None,
                     sql,
@@ -929,6 +935,7 @@ impl TypeDef {
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
+            params_optional: ty.params_optional(),
             can_be_rowid_alias: ty.can_be_rowid_alias(),
             array_element: ty.array_element().map(str::to_string),
             sql,
@@ -970,6 +977,7 @@ impl TypeDef {
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
             output: None,
+            params_optional: false,
             can_be_rowid_alias: false,
             array_element: None,
             sql,

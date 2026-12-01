@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::numeric::decimal::{
-    numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash,
+    numeric_check_stored, numeric_compare, numeric_compare_operands,
+    numeric_compare_operands_with_special_values, numeric_hash,
 };
 use crate::numeric::Numeric;
 use crate::types::AsValueRef;
@@ -43,6 +44,14 @@ static NUMERIC_DEF: OrderingDef = OrderingDef {
     name: "numeric",
     compare: numeric_compare,
     compare_operands: Some(numeric_compare_operands),
+    reads_text_operands: true,
+    hash: numeric_hash_dyn,
+};
+
+static NUMERIC_POSTGRES_DEF: OrderingDef = OrderingDef {
+    name: "numeric",
+    compare: numeric_compare,
+    compare_operands: Some(numeric_compare_operands_with_special_values),
     reads_text_operands: true,
     hash: numeric_hash_dyn,
 };
@@ -101,6 +110,8 @@ static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
 
 impl TypeOrdering {
     pub const NUMERIC: Self = Self(&NUMERIC_DEF);
+    /// Like [Self::NUMERIC], and a text operand may be `NaN` or an infinity.
+    pub const NUMERIC_POSTGRES: Self = Self(&NUMERIC_POSTGRES_DEF);
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
     pub const ARRAY: Self = Self(&ARRAY_DEF);

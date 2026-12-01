@@ -1,18 +1,20 @@
 //! The built-in types: the types that every database has when custom types
 //! are on.
 
-use super::{Conversion, StorageClass, Type};
+use super::{Conversion, StorageClass, TextInput, TextOutput, Type};
 use crate::ast::{self, ResolveType};
 use crate::functions::builtin::{
-    exec_boolean_to_int, exec_numeric_decode, exec_numeric_encode, exec_numeric_fit,
+    exec_boolean_to_int, exec_numeric_decode, exec_numeric_encode_with, exec_numeric_fit,
     exec_validate_ipaddr,
 };
 use crate::functions::datetime_input::exec_temporal_encode;
+use crate::numeric::decimal::{format_numeric_text, stored_numeric_text, Decimal};
 use crate::schema::{
     sqlite_operator, OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS,
     PREFIX_OPERATORS,
 };
 use crate::type_ordering::TypeOrdering;
+use crate::Numeric;
 use crate::{LimboError, Result, Value};
 
 /// The built-in types, in the order they are registered.
@@ -46,7 +48,7 @@ pub(crate) fn builtin_types() -> Vec<Box<dyn Type>> {
         Box::new(UncheckedText("macaddr")),
         Box::new(UncheckedText("macaddr8")),
         Box::new(Bytea),
-        Box::new(Numeric),
+        Box::new(NumericType::SQLITE),
     ]
 }
 
@@ -547,11 +549,20 @@ impl Type for Bytea {
 
 /// An exact decimal number. `numeric(precision, scale)` limits the digits; a
 /// column declared `numeric` has no limits. It is stored as a blob, which
-/// does not sort in the order of the numbers, and read as text.
-#[derive(Debug)]
-struct Numeric;
+/// does not sort in the order of the numbers, and read as text. The type of
+/// the SQLite dialect refuses `NaN` and the infinities; the type of the
+/// PostgreSQL dialect takes them and may be named without its parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct NumericType {
+    postgres: bool,
+}
 
-impl Type for Numeric {
+impl NumericType {
+    pub const SQLITE: NumericType = NumericType { postgres: false };
+    pub const POSTGRES: NumericType = NumericType { postgres: true };
+}
+
+impl Type for NumericType {
     fn name(&self) -> &str {
         "numeric"
     }
@@ -568,8 +579,28 @@ impl Type for Numeric {
         "blob"
     }
 
+    fn input(&self) -> Option<TextInput> {
+        Some(if self.postgres {
+            |_, text| numeric_input(text, true)
+        } else {
+            |_, text| numeric_input(text, false)
+        })
+    }
+
+    fn output(&self) -> Option<TextOutput> {
+        Some(numeric_output)
+    }
+
+    fn params_optional(&self) -> bool {
+        self.postgres
+    }
+
     fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_encode))
+        Some(Conversion::Function(if self.postgres {
+            numeric_encode_special
+        } else {
+            numeric_encode
+        }))
     }
 
     fn coerce(&self) -> Option<Conversion> {
@@ -585,7 +616,11 @@ impl Type for Numeric {
     }
 
     fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::NUMERIC)
+        Some(if self.postgres {
+            TypeOrdering::NUMERIC_POSTGRES
+        } else {
+            TypeOrdering::NUMERIC
+        })
     }
 
     fn reads_as(&self) -> Option<StorageClass> {
@@ -604,13 +639,24 @@ impl Type for Numeric {
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         use OperatorArg::{Exact, Real, Value};
         let mut signatures = Vec::new();
-        for (op, func) in [
-            ("+", "numeric_add"),
-            ("-", "numeric_sub"),
-            ("*", "numeric_mul"),
-            ("/", "numeric_div"),
-            ("%", "numeric_mod"),
-        ] {
+        let functions = if self.postgres {
+            [
+                ("+", "pg_numeric_add"),
+                ("-", "pg_numeric_sub"),
+                ("*", "pg_numeric_mul"),
+                ("/", "pg_numeric_div"),
+                ("%", "pg_numeric_mod"),
+            ]
+        } else {
+            [
+                ("+", "numeric_add"),
+                ("-", "numeric_sub"),
+                ("*", "numeric_mul"),
+                ("/", "numeric_div"),
+                ("%", "numeric_mod"),
+            ]
+        };
+        for (op, func) in functions {
             for args in [[Value, Value], [Value, Exact], [Exact, Value]] {
                 signatures.push(call(op, &args, func, "numeric"));
             }
@@ -618,13 +664,46 @@ impl Type for Numeric {
                 signatures.extend(sqlite_operator(op, Real));
             }
         }
-        signatures.push(call("-", &[Value], "numeric_neg", "numeric"));
+        let negate = if self.postgres {
+            "pg_numeric_neg"
+        } else {
+            "numeric_neg"
+        };
+        signatures.push(call("-", &[Value], negate, "numeric"));
         signatures
     }
 }
 
 fn numeric_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_numeric_encode(value)
+    exec_numeric_encode_with(value, false)
+}
+
+fn numeric_encode_special(value: &Value, _params: &[Value]) -> Result<Value> {
+    exec_numeric_encode_with(value, true)
+}
+
+/// The text of the number that `text` reads as, which a numeric column takes.
+fn numeric_input(text: &str, postgres: bool) -> Result<Value> {
+    Ok(Value::build_text(
+        Decimal::parse(text, postgres)?.to_string(),
+    ))
+}
+
+/// The text of a numeric as it is read. DECODE has written it already, but an
+/// element of an array still holds the integer or the REAL that was written.
+fn numeric_output(value: &Value) -> Result<String> {
+    match value {
+        Value::Text(text) => Ok(text.as_str().to_string()),
+        Value::Blob(stored) => stored_numeric_text(stored),
+        Value::Numeric(Numeric::Integer(integer)) => Ok(integer.to_string()),
+        Value::Numeric(Numeric::Float(float)) => {
+            format_numeric_text(&f64::from(*float).to_string())
+        }
+        other => Err(LimboError::InternalError(format!(
+            "a numeric reads as text, got {}",
+            other.value_type()
+        ))),
+    }
 }
 
 fn numeric_coerce(value: &Value, params: &[Value]) -> Result<Value> {

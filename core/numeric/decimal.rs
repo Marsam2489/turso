@@ -6,10 +6,65 @@ mod order;
 mod typmod;
 mod value;
 
-pub use order::{numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash};
+pub use order::{
+    numeric_check_stored, numeric_compare, numeric_compare_operands,
+    numeric_compare_operands_with_special_values, numeric_hash,
+};
 pub use value::Decimal;
 
 /// The text of the numeric that `text` reads as, such as `0.002` for `2e-3`.
 pub fn format_numeric_text(text: &str) -> crate::Result<String> {
     text.parse::<Decimal>().map(|value| value.to_string())
+}
+
+/// The text of the stored numeric `blob`.
+pub fn stored_numeric_text(blob: &[u8]) -> crate::Result<String> {
+    Decimal::from_blob(blob).map(|value| value.to_string())
+}
+
+/// An arithmetic operator on numerics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Negate,
+}
+
+/// `left op right` as the numeric of PostgreSQL computes it, as the text a
+/// numeric column reads. An operand is an integer, a REAL, text, or a stored
+/// numeric, and NaN and the infinities are numbers. `right` is `None` for `Negate`.
+pub fn numeric_arithmetic(
+    operator: NumericOperator,
+    left: &crate::Value,
+    right: Option<&crate::Value>,
+) -> crate::Result<crate::Value> {
+    use crate::Value;
+    let operands = [Some(left), right];
+    if operands
+        .iter()
+        .flatten()
+        .any(|value| matches!(value, Value::Null))
+    {
+        return Ok(Value::Null);
+    }
+    let left = Decimal::from_value_with(left, true)?;
+    let result = match (operator, right) {
+        (NumericOperator::Negate, None) => left.neg(),
+        (operator, Some(right)) => {
+            let right = Decimal::from_value_with(right, true)?;
+            match operator {
+                NumericOperator::Add => left.add(&right)?,
+                NumericOperator::Subtract => left.sub(&right)?,
+                NumericOperator::Multiply => left.mul(&right)?,
+                NumericOperator::Divide => left.div(&right)?,
+                NumericOperator::Remainder => left.rem(&right)?,
+                NumericOperator::Negate => unreachable!("negation has one operand"),
+            }
+        }
+        (_, None) => unreachable!("a binary operator has two operands"),
+    };
+    Ok(Value::build_text(result.to_string()))
 }

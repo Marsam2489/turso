@@ -1312,9 +1312,15 @@ pub(crate) fn exec_validate_ipaddr(value: &Value) -> crate::Result<Value> {
 
 /// The stored form of the number `value` as a numeric.
 pub(crate) fn exec_numeric_encode(value: &Value) -> crate::Result<Value> {
+    exec_numeric_encode_with(value, false)
+}
+
+/// Like [`exec_numeric_encode`], and with `allow_special` text may be `NaN` or
+/// an infinity.
+pub(crate) fn exec_numeric_encode_with(value: &Value, allow_special: bool) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
-        other => Value::from_blob(Decimal::from_value(other)?.to_blob()),
+        other => Value::from_blob(Decimal::from_value_with(other, allow_special)?.to_blob()),
     })
 }
 

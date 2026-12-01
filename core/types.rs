@@ -37,6 +37,7 @@ mod builtin;
 mod custom_type;
 
 pub(crate) use builtin::builtin_types;
+pub use builtin::NumericType;
 pub use custom_type::{Conversion, ConversionFn, TextInput, TextOutput, Type, UserType};
 
 /// SQLite by default uses 2000 as maximum numbers in a row.
