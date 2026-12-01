@@ -608,7 +608,7 @@ impl Type for NumericType {
     }
 
     fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_decode))
+        (!self.postgres).then_some(Conversion::Function(numeric_decode))
     }
 
     fn range_offsets(&self) -> RangeOffsets {
@@ -624,7 +624,7 @@ impl Type for NumericType {
     }
 
     fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
+        (!self.postgres).then_some(StorageClass::Text)
     }
 
     /// `numeric op x` and `x op numeric` for `+ - * / %`, and `-numeric`,
@@ -689,8 +689,10 @@ fn numeric_input(text: &str, postgres: bool) -> Result<Value> {
     ))
 }
 
-/// The text of a numeric as it is read. DECODE has written it already, but an
-/// element of an array still holds the integer or the REAL that was written.
+/// The text of a numeric as it is read: the stored form for the numeric of
+/// PostgreSQL, which has no DECODE, and the text that DECODE wrote for the
+/// numeric of SQLite. An element of an array can still hold the integer or
+/// the REAL that was written.
 fn numeric_output(value: &Value) -> Result<String> {
     match value {
         Value::Text(text) => Ok(text.as_str().to_string()),

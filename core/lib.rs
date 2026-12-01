@@ -186,7 +186,8 @@ pub use io::{
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{
     decimal::{
-        format_numeric_text, numeric_arithmetic, stored_numeric_text, Decimal, NumericOperator,
+        format_numeric_text, numeric_arithmetic, numeric_function, stored_numeric_text, Decimal,
+        NumericFunction, NumericOperator,
     },
     double::Double,
     Numeric,
