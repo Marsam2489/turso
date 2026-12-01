@@ -59,53 +59,79 @@ static NUMERIC_POSTGRES_DEF: OrderingDef = OrderingDef {
 static ARRAY_DEF: OrderingDef = OrderingDef {
     name: "array",
     compare: |left, right| {
-        ArraySortKey::of(left, parse_text_array_value, false).cmp(&ArraySortKey::of(
+        ArraySortKey::of(left, parse_text_array_value, false, None).cmp(&ArraySortKey::of(
             right,
             parse_text_array_value,
             false,
+            None,
         ))
     },
     compare_operands: None,
     reads_text_operands: true,
     hash: |value, mut state| {
-        ArraySortKey::of(value, parse_text_array_value, false).hash(&mut state)
+        ArraySortKey::of(value, parse_text_array_value, false, None).hash(&mut state)
     },
 };
 
-static TEXT_ARRAY_DEF: OrderingDef = OrderingDef {
-    name: "text_array",
+static TEXT_ARRAY_DEF: OrderingDef =
+    OrderingDef {
+        name: "text_array",
+        compare: |left, right| {
+            ArraySortKey::of(left, parse_text_array_of_texts_value, false, None).cmp(
+                &ArraySortKey::of(right, parse_text_array_of_texts_value, false, None),
+            )
+        },
+        compare_operands: None,
+        reads_text_operands: true,
+        hash: |value, mut state| {
+            ArraySortKey::of(value, parse_text_array_of_texts_value, false, None).hash(&mut state)
+        },
+    };
+
+static NUMERIC_POSTGRES_ARRAY_DEF: OrderingDef = OrderingDef {
+    name: "numeric_array",
     compare: |left, right| {
-        ArraySortKey::of(left, parse_text_array_of_texts_value, false).cmp(&ArraySortKey::of(
+        let element = Some(TypeOrdering::NUMERIC_POSTGRES);
+        ArraySortKey::of(left, parse_text_array_value, false, element).cmp(&ArraySortKey::of(
             right,
-            parse_text_array_of_texts_value,
+            parse_text_array_value,
             false,
+            element,
         ))
     },
     compare_operands: None,
     reads_text_operands: true,
     hash: |value, mut state| {
-        ArraySortKey::of(value, parse_text_array_of_texts_value, false).hash(&mut state)
+        ArraySortKey::of(
+            value,
+            parse_text_array_value,
+            false,
+            Some(TypeOrdering::NUMERIC_POSTGRES),
+        )
+        .hash(&mut state)
     },
 };
 
 static STORED_ARRAY_DEF: OrderingDef = OrderingDef {
     name: "stored_array",
     compare: |left, right| {
-        ArraySortKey::of(left, no_array, false).cmp(&ArraySortKey::of(right, no_array, false))
+        ArraySortKey::of(left, no_array, false, None)
+            .cmp(&ArraySortKey::of(right, no_array, false, None))
     },
     compare_operands: None,
     reads_text_operands: false,
-    hash: |value, mut state| ArraySortKey::of(value, no_array, false).hash(&mut state),
+    hash: |value, mut state| ArraySortKey::of(value, no_array, false, None).hash(&mut state),
 };
 
 static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
     name: "stored_vector",
     compare: |left, right| {
-        ArraySortKey::of(left, no_array, true).cmp(&ArraySortKey::of(right, no_array, true))
+        ArraySortKey::of(left, no_array, true, None)
+            .cmp(&ArraySortKey::of(right, no_array, true, None))
     },
     compare_operands: None,
     reads_text_operands: false,
-    hash: |value, mut state| ArraySortKey::of(value, no_array, true).hash(&mut state),
+    hash: |value, mut state| ArraySortKey::of(value, no_array, true, None).hash(&mut state),
 };
 
 impl TypeOrdering {
@@ -123,6 +149,30 @@ impl TypeOrdering {
     /// Like [Self::STORED_ARRAY], but a shorter array is less than a longer one,
     /// as for `oidvector`.
     pub const STORED_VECTOR: Self = Self(&STORED_VECTOR_DEF);
+
+    /// The order of arrays whose elements compare in the order `element`, or
+    /// `None` for an order that arrays do not take: only the numeric of
+    /// PostgreSQL, which keeps its stored form, has one. The numeric of SQLite
+    /// reads its elements as text.
+    pub fn array_of(element: Self) -> Option<Self> {
+        if element == Self::NUMERIC_POSTGRES {
+            Some(Self(&NUMERIC_POSTGRES_ARRAY_DEF))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the order is that of arrays.
+    pub fn is_array(self) -> bool {
+        [
+            Self::ARRAY,
+            Self::TEXT_ARRAY,
+            Self::STORED_ARRAY,
+            Self::STORED_VECTOR,
+            Self(&NUMERIC_POSTGRES_ARRAY_DEF),
+        ]
+        .contains(&self)
+    }
 
     pub const fn new(def: &'static OrderingDef) -> Self {
         Self(def)
@@ -161,6 +211,17 @@ impl TypeOrdering {
     pub fn check_stored(self, value: ValueRef) -> crate::Result<()> {
         if self == Self::NUMERIC {
             numeric_check_stored(value)
+        } else if self == Self(&NUMERIC_POSTGRES_ARRAY_DEF) {
+            let ValueRef::Blob(blob) = value else {
+                return Ok(());
+            };
+            let Ok(array) = ArrayValue::decode(blob) else {
+                return Ok(());
+            };
+            array
+                .elements
+                .iter()
+                .try_for_each(|element| numeric_check_stored(element.as_value_ref()))
         } else {
             Ok(())
         }
@@ -220,12 +281,14 @@ enum ArraySortKey<'a> {
 }
 
 impl<'a> ArraySortKey<'a> {
-    /// `parse_text` reads an array in text form, and `length_first` compares
-    /// the lengths of two arrays before their elements.
+    /// `parse_text` reads an array in text form, `length_first` compares the
+    /// lengths of two arrays before their elements, and `element` is the order
+    /// of the elements when the type of the elements has one.
     fn of(
         value: ValueRef<'a>,
         parse_text: fn(&str) -> Option<ArrayValue>,
         length_first: bool,
+        element: Option<TypeOrdering>,
     ) -> Self {
         let array = match value {
             ValueRef::Null => return Self::Null,
@@ -234,7 +297,7 @@ impl<'a> ArraySortKey<'a> {
             ValueRef::Numeric(_) => None,
         };
         match array {
-            Some(array) => Self::Elements(ArrayElements(array, length_first)),
+            Some(array) => Self::Elements(ArrayElements(array, length_first, element)),
             None => Self::Other(value),
         }
     }
@@ -249,7 +312,10 @@ impl Hash for ArraySortKey<'_> {
                 array.0.elements.len().hash(state);
                 array.0.lower_bound.hash(state);
                 for element in &array.0.elements {
-                    hash_sqlite_value(element.as_value_ref(), state);
+                    match array.2 {
+                        Some(ordering) => ordering.hash(element.as_value_ref(), state),
+                        None => hash_sqlite_value(element.as_value_ref(), state),
+                    }
                 }
             }
             Self::Other(value) => {
@@ -264,7 +330,7 @@ impl Hash for ArraySortKey<'_> {
 /// by length, then by lower bound. A NULL element is greater than any other
 /// element and equal to another NULL. Other elements compare in SQLite's
 /// order.
-struct ArrayElements(ArrayValue, bool);
+struct ArrayElements(ArrayValue, bool, Option<TypeOrdering>);
 
 impl PartialEq for ArrayElements {
     fn eq(&self, other: &Self) -> bool {
@@ -288,14 +354,35 @@ impl Ord for ArrayElements {
             Ordering::Equal
         };
         by_length
-            .then_with(|| {
-                self.0
-                    .elements
-                    .iter()
-                    .map(null_last_key)
-                    .cmp(other.0.elements.iter().map(null_last_key))
-            })
+            .then_with(|| self.compare_elements(other))
             .then(self.0.lower_bound.cmp(&other.0.lower_bound))
+    }
+}
+
+impl ArrayElements {
+    /// The elements in order, as the order of the type of the elements
+    /// compares two of them, when it has one.
+    fn compare_elements(&self, other: &Self) -> Ordering {
+        let Some(ordering) = self.2 else {
+            return self
+                .0
+                .elements
+                .iter()
+                .map(null_last_key)
+                .cmp(other.0.elements.iter().map(null_last_key));
+        };
+        for (left, right) in self.0.elements.iter().zip(&other.0.elements) {
+            let result = match (left, right) {
+                (Value::Null, Value::Null) => Ordering::Equal,
+                (Value::Null, _) => Ordering::Greater,
+                (_, Value::Null) => Ordering::Less,
+                _ => ordering.compare(left.as_value_ref(), right.as_value_ref()),
+            };
+            if result != Ordering::Equal {
+                return result;
+            }
+        }
+        self.0.elements.len().cmp(&other.0.elements.len())
     }
 }
 
@@ -409,6 +496,46 @@ mod tests {
                 &[array_with_bound(0, &[1, 2, 3])],
             ],
         );
+    }
+
+    fn numeric_array(texts: &[&str]) -> Value {
+        ArrayValue {
+            lower_bound: 1,
+            elements: texts
+                .iter()
+                .map(|text| {
+                    Value::from_blob(
+                        crate::numeric::decimal::Decimal::parse(text, true)
+                            .unwrap()
+                            .to_blob(),
+                    )
+                })
+                .collect(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn array_of_numerics_compares_the_numbers_in_it() {
+        let ordering = TypeOrdering::array_of(TypeOrdering::NUMERIC_POSTGRES).unwrap();
+        assert_order(
+            ordering,
+            &[
+                &[Value::Null],
+                &[numeric_array(&["-1"])],
+                &[
+                    numeric_array(&["1.5", "2"]),
+                    numeric_array(&["1.50", "2.0"]),
+                ],
+                &[numeric_array(&["9", "10"])],
+                &[numeric_array(&["10", "9"])],
+                &[numeric_array(&["10", "9", "1"])],
+                &[numeric_array(&["NaN"])],
+            ],
+        );
+        assert!(TypeOrdering::array_of(TypeOrdering::NUMERIC).is_none());
+        assert!(ordering.is_array());
     }
 
     #[test]

@@ -726,9 +726,7 @@ fn common_ordering(
     }
     match (found, array_of_unknown_elements) {
         (None, Some(_)) => Ok(Some(TypeOrdering::ARRAY)),
-        (Some((other, other_ty)), Some(array_ty))
-            if ![TypeOrdering::ARRAY, TypeOrdering::TEXT_ARRAY].contains(&other) =>
-        {
+        (Some((other, other_ty)), Some(array_ty)) if !other.is_array() => {
             Err(cannot_compare(other_ty, array_ty))
         }
         (found, _) => Ok(found.map(|(ordering, _)| ordering)),

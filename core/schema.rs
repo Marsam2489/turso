@@ -451,6 +451,15 @@ impl ResolvedType {
         self.chain.iter().any(|td| td.has_encode_or_coerce())
     }
 
+    /// Whether the elements that an array written as text names are read as
+    /// text, as the type's ENCODE reads them: a built-in type that takes any
+    /// value and has an ENCODE, such as numeric, whose `1.50` must keep its
+    /// digits.
+    pub fn reads_array_tokens_as_text(&self) -> bool {
+        let leaf = self.leaf();
+        leaf.is_builtin && leaf.encode().is_some() && leaf.value_input_type() == "any"
+    }
+
     /// Whether reading a stored value of the type runs a DECODE.
     pub fn has_decode(&self) -> bool {
         self.chain.iter().any(|td| td.decode().is_some())
@@ -2264,8 +2273,10 @@ impl Schema {
     }
 
     /// Fails when `element_type` is neither a STRICT type nor a custom type,
-    /// or when it has its own order, as numeric does. Array elements compare
-    /// by their stored form, which does not sort in the type's order.
+    /// or when it has an order of its own that arrays do not take. Array
+    /// elements compare by their stored form, which does not sort in the
+    /// type's order, unless the array order knows the order of the elements
+    /// (see `TypeOrdering::array_of`).
     pub fn check_array_element_type(&self, element_type: &str) -> crate::Result<()> {
         let Some(type_def) = self.get_type_def_unchecked(element_type) else {
             return match StrictType::named(element_type) {
@@ -2276,7 +2287,9 @@ impl Schema {
                 ),
             };
         };
-        if self.type_ordering(type_def).is_some() {
+        if self.type_ordering(type_def).is_some_and(|ordering| {
+            crate::type_ordering::TypeOrdering::array_of(ordering).is_none()
+        }) {
             crate::bail_parse_error!(
                 "arrays of type {} are not supported, because their elements would not compare in the order of {}",
                 type_def.name,

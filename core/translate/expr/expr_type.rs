@@ -771,6 +771,10 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
     match ty {
         ExprType::Custom { type_def, .. } => schema.type_ordering(type_def),
         ExprType::Array { element, .. } => {
+            if let Some(ordering) = type_ordering(element, schema).and_then(TypeOrdering::array_of)
+            {
+                return Some(ordering);
+            }
             // Elements compare by their stored form.
             let element_is_text = matches!(
                 stored_operand_type(element.as_ref().clone()),

@@ -419,6 +419,9 @@ pub struct ArrayEncodeData {
     /// The number of dimensions of the array: 2 for INTEGER[][].
     pub dimensions: u32,
     pub target: ArrayEncodeTarget,
+    /// Whether the elements of an array written as text stay text, as in
+    /// `'{1.50}'`, and are not read as numbers.
+    pub text_tokens: bool,
 }
 
 /// Where the array an ArrayEncode builds goes, which its error for a value

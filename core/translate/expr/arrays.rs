@@ -142,6 +142,8 @@ pub(crate) enum ArrayInput<'a> {
     /// Text such as `'{1,2}'`, parsed into an array. Any other value is an
     /// error that names `target`.
     Text(&'a ArrayEncodeTarget),
+    /// Like `Text`, and each element stays text, such as `1.50`.
+    TextTokens(&'a ArrayEncodeTarget),
     /// Text parsed into an array when it is one. Any other value is left as it
     /// is, so that an index key such as `'x'` matches no row, as in a scan.
     TextIfArray,
@@ -158,12 +160,13 @@ pub(crate) fn emit_array_leaf_loop(
     input: ArrayInput,
     transform_leaf: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
 ) -> Result<()> {
-    let parse = |program: &mut ProgramBuilder, target: ArrayEncodeTarget| {
+    let parse = |program: &mut ProgramBuilder, target: ArrayEncodeTarget, tokens_are_text: bool| {
         program.emit_insn(Insn::ArrayEncode {
             data: Box::new(ArrayEncodeData {
                 reg,
                 element_type: "ANY".into(),
                 element_kind: StrictType::Any,
+                text_tokens: tokens_are_text,
                 dimensions,
                 target,
             }),
@@ -172,7 +175,11 @@ pub(crate) fn emit_array_leaf_loop(
     let not_an_array_label = match input {
         ArrayInput::Blob => None,
         ArrayInput::Text(target) => {
-            parse(program, target.clone());
+            parse(program, target.clone(), false);
+            None
+        }
+        ArrayInput::TextTokens(target) => {
+            parse(program, target.clone(), true);
             None
         }
         ArrayInput::TextIfArray => {
@@ -187,7 +194,7 @@ pub(crate) fn emit_array_leaf_loop(
                 reg: length_reg,
                 target_pc: label,
             });
-            parse(program, ArrayEncodeTarget::IndexKey);
+            parse(program, ArrayEncodeTarget::IndexKey, false);
             Some(label)
         }
     };
@@ -242,7 +249,11 @@ pub(super) fn emit_array_encode_as(
                 program,
                 reg,
                 col.array_dimensions(),
-                ArrayInput::Text(&target),
+                if resolved.reads_array_tokens_as_text() {
+                    ArrayInput::TextTokens(&target)
+                } else {
+                    ArrayInput::Text(&target)
+                },
                 |program, leaf_reg| {
                     emit_store_value(
                         program,
@@ -282,6 +293,7 @@ pub(super) fn emit_array_encode_as(
             element_kind,
             dimensions: col.array_dimensions(),
             target,
+            text_tokens: false,
         }),
     });
     Ok(())

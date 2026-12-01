@@ -924,7 +924,11 @@ fn translate_cast_expr(
                     program,
                     target_register,
                     tn.array_dimensions,
-                    ArrayInput::Text(&crate::vdbe::insn::ArrayEncodeTarget::Cast),
+                    if resolved.reads_array_tokens_as_text() {
+                        ArrayInput::TextTokens(&crate::vdbe::insn::ArrayEncodeTarget::Cast)
+                    } else {
+                        ArrayInput::Text(&crate::vdbe::insn::ArrayEncodeTarget::Cast)
+                    },
                     |program, leaf_reg| {
                         emit_custom_type_cast(program, resolved, &element_type, leaf_reg, resolver)
                     },
