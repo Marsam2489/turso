@@ -724,9 +724,9 @@ impl WriteSql for Stmt {
                                 if i > 0 {
                                     s.punct(",")?;
                                 }
-                                s.text(&param.name)?;
+                                s.text(&Name::exact(param.name.clone()).as_ident())?;
                                 if let Some(ref ty) = param.ty {
-                                    s.text(ty)?;
+                                    s.text(&Name::exact(ty.clone()).as_ident())?;
                                 }
                             }
                             s.punct(")")?;

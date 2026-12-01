@@ -5143,16 +5143,16 @@ impl<'a> Parser<'a> {
             if tok.token_type == TK_LP {
                 eat_assert!(self, TK_LP);
                 loop {
-                    let param_tok = self.eat()?;
-                    let param_name = match param_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
-                        _ => return Err(Error::ParseError("expected parameter name".to_owned())),
-                    };
+                    let param_name = self.parse_nm()?.as_str().to_owned();
                     // Check for optional type annotation (next token is ID, not comma/RP)
                     let param_ty = match self.peek()? {
                         Some(t) if t.token_type == TK_ID => {
                             let ty_tok = self.eat()?;
-                            Some(from_bytes(ty_tok.unwrap().as_bytes()).to_lowercase())
+                            Some(
+                                Name::from_bytes(ty_tok.unwrap().as_bytes())
+                                    .as_str()
+                                    .to_lowercase(),
+                            )
                         }
                         _ => None,
                     };
@@ -5185,7 +5185,9 @@ impl<'a> Parser<'a> {
 
         let base_type_tok = self.eat()?;
         let base = match base_type_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()).to_lowercase(),
+            Some(tok) if tok.token_type == TK_ID => {
+                Name::from_bytes(tok.as_bytes()).as_str().to_lowercase()
+            }
             _ => return Err(Error::ParseError("expected base type name".to_owned())),
         };
 
