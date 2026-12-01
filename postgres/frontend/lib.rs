@@ -10,6 +10,7 @@ mod copy;
 mod deparse;
 mod descriptions;
 mod error;
+mod function_choice;
 mod functions;
 mod open;
 mod operators;

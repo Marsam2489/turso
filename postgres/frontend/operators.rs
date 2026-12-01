@@ -56,6 +56,11 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if op == "~~" {
         return choose_like(operands);
     }
+    if op == "||" {
+        if let Some(choice) = concatenate_numbers(operands) {
+            return Ok(choice);
+        }
+    }
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
@@ -116,6 +121,30 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
         function: operator_function(op, &[ty, ty]),
+    }))
+}
+
+/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a numeric or float operand to text, and the other operands are left to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
+/// The choice of `||` when an operand is a numeric, a float4 or a float8: the
+/// operand is written as text with the output function of its type.
+fn concatenate_numbers(operands: &[OperandType]) -> Option<OperatorChoice> {
+    let [left, right] = operands else {
+        return None;
+    };
+    let casts = [left, right].map(crate::function_choice::registered_number);
+    if casts.iter().all(Option::is_none) {
+        return None;
+    }
+    let text = ast::Type {
+        name: "text".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: TEXT_CONCATENATION,
+        operands: vec![text.clone(), text],
+        cast_operands: casts.iter().map(Option::is_some).collect(),
+        function: None,
     }))
 }
 
@@ -854,6 +883,8 @@ const DATE: i64 = 1082;
 const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
 const NUMERIC: i64 = 1700;
+/// The `oid` of the pg_operator row of `text || text`.
+const TEXT_CONCATENATION: i64 = 654;
 const UUID: i64 = 2950;
 const VARCHAR: i64 = 1043;
 
