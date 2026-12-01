@@ -294,7 +294,21 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
         })
     };
     let most = candidates().map(exact_matches).max()?;
-    let mut best = candidates().filter(|row| exact_matches(row) == most);
+    // Of the rows that tie, PostgreSQL keeps the ones whose operands are of
+    // the preferred type of their category, which is float8 for numbers.
+    let preferred = |row: &Operator| {
+        [row.left, row.right]
+            .into_iter()
+            .filter(|oid| is_preferred_type(*oid))
+            .count()
+    };
+    let tied: Vec<&Operator> = candidates()
+        .filter(|row| exact_matches(row) == most)
+        .collect();
+    let most_preferred = tied.iter().map(|row| preferred(row)).max()?;
+    let mut best = tied
+        .into_iter()
+        .filter(|row| preferred(row) == most_preferred);
     let row = best.next().filter(|_| best.next().is_none())?;
     let cast_operands = vec![
         casts_wrapping(left.as_ref(), row.left),
@@ -836,8 +850,15 @@ fn fits_oid(operand: Option<i64>, expected: i64) -> bool {
 }
 
 /// Whether casting `operand`, an operand of unknown type when it is `None`, to
-/// the type `wanted` wraps a negative integer around.
+/// the type `wanted` changes the value the engine holds: it wraps a negative
+/// integer around, or it turns a numeric, which the engine holds as a stored
+/// numeric, into a float.
 fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
+    if operand.is_some_and(|operand| {
+        operand.engine.is_none() && operand.oid == NUMERIC && [FLOAT4, FLOAT8].contains(&wanted)
+    }) {
+        return true;
+    }
     let source = match operand {
         Some(operand) => match cast_type_of(operand.oid) {
             Some(source) => Some(source),
@@ -846,6 +867,12 @@ fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
         None => None,
     };
     cast_type_of(wanted).is_some_and(|target| wraps_negative_integers(source, target))
+}
+
+/// Whether the type `oid` is the preferred type of its category (`typispreferred`
+/// of its pg_type row).
+fn is_preferred_type(oid: i64) -> bool {
+    crate::pg_type::built_in_type(oid).is_some_and(|ty| ty.is_preferred)
 }
 
 fn cast_type_of(oid: i64) -> Option<CastType> {
