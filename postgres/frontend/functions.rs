@@ -564,6 +564,7 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     type Output = O;
 
     fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<O> {
+        crate::function_choice::reject_stored_numeric(self.name, args)?;
         Ok(IOResult::Done((self.step)(context, args)?))
     }
 }

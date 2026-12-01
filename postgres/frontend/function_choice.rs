@@ -7,8 +7,37 @@ use crate::error::sqlstate_error;
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
-use turso_core::Result;
-use turso_pg_parser::sqlstate::SQLSTATE_UNDEFINED_FUNCTION;
+use turso_core::{Register, Result, Value};
+use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
+
+/// The functions that may be given a stored numeric whatever they are: those
+/// that give a value back unchanged, the conversion of casts, and the
+/// functions of the frontend that read a numeric.
+const TAKES_STORED_NUMERIC: [&str; 11] = [
+    "coalesce", "ifnull", "nullif", "iif", "min", "max", "greatest", "least", "pg_cast", "typeof",
+    "unlikely",
+];
+
+/// Fails when a function that does not read a stored numeric is given one. A
+/// call that `choose_function` leaves to the engine, because the type of an
+/// argument is not known where the call is written, gets here with the stored
+/// blob, which the function would read as bytes and give a wrong answer.
+pub(crate) fn reject_stored_numeric(name: &str, args: &[Register]) -> Result<()> {
+    let is_stored_numeric = |arg: &Register| {
+        matches!(arg.get_value(), Value::Blob(blob)
+            if blob.first() == Some(&0xFF) && turso_core::stored_numeric_text(blob.as_slice()).is_ok())
+    };
+    if !args.iter().any(is_stored_numeric)
+        || TAKES_STORED_NUMERIC.contains(&name.to_ascii_lowercase().as_str())
+    {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("function {name}(numeric) is not supported"),
+        None,
+    ))
+}
 
 pub(crate) fn choose_function(
     name: &str,
@@ -20,6 +49,10 @@ pub(crate) fn choose_function(
         "concat" | "concat_ws" | "format" => Ok(cast_to_text(args(), &name)),
         "current_setting" => refuse_numbers(&name, args()),
         "sum" | "avg" => Ok(choose_numeric_aggregate(&name, args())),
+        "total" | "group_concat" | "string_agg" | "json_agg" | "jsonb_agg" | "json_group_array"
+        | "jsonb_group_array" | "json_object_agg" | "jsonb_object_agg" => {
+            refuse_numeric_aggregate(&name, args())
+        }
         _ if numeric_function_name(&name).is_some() => Ok(choose_numeric_function(&name, args())),
         _ if FLOAT_MATH.contains(&name.as_str()) => Ok(cast_numeric_to_float8(args())),
         _ => Ok(FunctionChoice::LeftToTheEngine),
@@ -166,6 +199,21 @@ fn cast_to_text(args: Vec<OperandType>, name: &str) -> FunctionChoice {
         cast_args,
         cast_result: None,
     })
+}
+
+/// The aggregates that would read a stored numeric as bytes.
+fn refuse_numeric_aggregate(name: &str, args: Vec<OperandType>) -> Result<FunctionChoice> {
+    if args
+        .iter()
+        .any(|arg| matches!(registered_number(arg), Some("numeric")))
+    {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("function {name}(numeric) is not supported"),
+            None,
+        ));
+    }
+    Ok(FunctionChoice::LeftToTheEngine)
 }
 
 /// Fails as PostgreSQL does when the first argument is a number and the

@@ -216,11 +216,16 @@ test jsonb-arrow-of-lone-surrogate-in-another-element-errors {
 @sqlstate 22P02
 expect error {}
 
+@compat-gap "operator:jsonb -> numeric"
 test jsonb-arrow-with-numeric-key-errors {
     SELECT '[1]'::jsonb -> 1.5;
 }
 @sqlstate 42883
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    not supported
+}
 
 test bytea-arrow-errors {
     SELECT '\x01'::bytea -> 'a';

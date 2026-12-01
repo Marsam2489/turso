@@ -300,6 +300,7 @@ impl Dialect for PostgresDialect {
         if matches!(func, ScalarFunc::ConcatWs) {
             return Ok(concat_ws_joining_empty_arguments(args));
         }
+        crate::function_choice::reject_stored_numeric(&func.to_string(), args)?;
         call_builtin_scalar(context, func, args)
     }
 
