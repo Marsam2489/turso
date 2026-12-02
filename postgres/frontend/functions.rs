@@ -1084,7 +1084,7 @@ pub(crate) fn quote_literal(text: &str) -> String {
 
 /// PostgreSQL's json_strip_nulls(json): drops object fields whose value is null,
 /// keeping number text and duplicate keys as the json type does.
-fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
+fn exec_json_strip_nulls(value: &Value) -> Result<Option<Json>> {
     let json = match value {
         Value::Null => return Ok(None),
         Value::Text(text) => text.as_str(),
@@ -1099,7 +1099,7 @@ fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
     serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
     let mut stripped = String::with_capacity(json.len());
     copy_without_null_fields(json, &mut 0, 0, &mut stripped)?;
-    Ok(Some(stripped))
+    Ok(Some(Json(stripped)))
 }
 
 /// Appends the rows of PostgreSQL's json_each(json): the key of each member
