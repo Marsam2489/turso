@@ -2888,6 +2888,13 @@ test to-json-takes-one-argument {
 expect error {
 }
 
+test to-json-of-two-literals-without-a-type-finds-no-function {
+    SELECT to_json('a', 'b');
+}
+@sqlstate 42883
+expect error {
+}
+
 @setup t_id_s_n_arr_ia_j_ok_with_rows
 test to-json-scalar {
     SELECT to_json(s), to_jsonb(n) FROM t WHERE id = 1;

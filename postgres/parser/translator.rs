@@ -4855,7 +4855,12 @@ impl PostgreSQLTranslator {
                 "substring() with a regular expression or SIMILAR pattern",
             ));
         }
-        if takes_anyelement(&func_name) && func_call.args.iter().any(is_untyped_literal) {
+        // A call with another number of arguments finds no function, which is
+        // the error PostgreSQL reports first.
+        if takes_anyelement(&func_name)
+            && func_call.args.len() == 1
+            && is_untyped_literal(&func_call.args[0])
+        {
             return Err(ParseError::sqlstate(
                 SQLSTATE_DATATYPE_MISMATCH,
                 "could not determine polymorphic type because input has type unknown",
