@@ -767,7 +767,7 @@ fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
     cast_type_of(wanted).is_some_and(|target| wraps_negative_integers(source, target))
 }
 
-fn cast_type_of(oid: i64) -> Option<CastType> {
+pub(crate) fn cast_type_of(oid: i64) -> Option<CastType> {
     CastType::from_name(pg_type_name(oid)?)
 }
 

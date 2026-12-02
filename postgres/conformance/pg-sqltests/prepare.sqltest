@@ -156,6 +156,31 @@ expect {
     abcdef
 }
 
+test execute-refuses-a-number-for-a-bytea-parameter {
+    PREPARE b(bytea) AS SELECT $1;
+    EXECUTE b(5);
+}
+@sqlstate 42804
+expect error {
+    parameter \$1 of type integer cannot be coerced to the expected type bytea
+}
+
+test prepare-refuses-a-query-that-names-a-missing-table {
+    PREPARE q(int) AS SELECT * FROM no_such_table WHERE id = $1;
+}
+@sqlstate 42P01
+expect error {
+    no_such_table
+}
+
+test prepare-refuses-an-unknown-parameter-type {
+    PREPARE q(nosuchtype) AS SELECT 1;
+}
+@sqlstate 42704
+expect error {
+    nosuchtype
+}
+
 @compat-gap "syntax:prepare"
 test prepare-with-a-parameter-whose-type-is-not-written {
     PREPARE q AS SELECT $1::int + 1;

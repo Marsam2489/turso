@@ -5,10 +5,12 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
+use crate::casts::{resolve, CastType};
 use crate::catalog::{self, PostgresDialect};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::operators::cast_type_of;
 use crate::pg_type::{regtype_oid_of_text, type_exists, NamedTypeKind, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
@@ -17,7 +19,7 @@ use crate::settings::{
 };
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
-use turso_core::dialect::Dialect;
+use turso_core::dialect::{CastContext, Dialect};
 use turso_core::function::Func;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
@@ -27,7 +29,7 @@ use turso_core::{
 use turso_core::{DependentObject, NamespaceId};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
-use turso_pg_parser::prepared::{PgConstantKind, PgExecuteArg, PgExecuteStmt};
+use turso_pg_parser::prepared::{PgConstantKind, PgExecuteArg, PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DATATYPE_MISMATCH,
     SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_SCHEMA,
@@ -694,42 +696,50 @@ fn execute_argument_value(
         .ok_or_else(|| LimboError::InternalError("the cast of an argument has no value".into()))
 }
 
-/// PostgreSQL has no assignment cast from a boolean to a number or from a
-/// number to a boolean, though an explicit cast exists for both.
+/// Refuses a constant that has no assignment cast to the type of its
+/// parameter, with the error of PostgreSQL for a parameter.
 fn reject_uncoercible_argument(
     conn: &Arc<Connection>,
     number: usize,
     arg: &PgExecuteArg,
     type_text: &str,
 ) -> Result<()> {
-    const BOOL: i64 = 16;
-    const STRING_TYPES: [i64; 4] = [19, 25, 1042, 1043];
     let named = crate::pg_type::lookup_type_name(conn, type_text)?;
     let NamedTypeKind::BuiltIn { oid, .. } = named.kind else {
         return Ok(());
     };
-    if named.array_dimensions > 0 {
+    let (Some(target), 0) = (cast_type_of(oid), named.array_dimensions) else {
         return Ok(());
-    }
-    let given = match arg.kind {
-        PgConstantKind::Boolean if oid != BOOL && !STRING_TYPES.contains(&oid) => "boolean",
-        PgConstantKind::Number if oid == BOOL => {
-            if arg.literal.contains(['.', 'e', 'E']) {
-                "numeric"
-            } else {
-                "integer"
-            }
-        }
-        _ => return Ok(()),
     };
-    Err(sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
-        format!(
-            "parameter ${number} of type {given} cannot be coerced to the expected type {}",
-            crate::pg_type::regtype_text(conn, oid)
-        ),
-        None,
-    ))
+    let (source, given) = match arg.kind {
+        PgConstantKind::Boolean => (CastType::Bool, "boolean"),
+        PgConstantKind::Number if arg.literal.contains(['.', 'e', 'E']) => {
+            (CastType::Numeric, "numeric")
+        }
+        PgConstantKind::Number => (CastType::Int4, "integer"),
+        PgConstantKind::Null | PgConstantKind::Other => return Ok(()),
+    };
+    resolve(source, target, CastContext::Assignment).map_err(|_| {
+        sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "parameter ${number} of type {given} cannot be coerced to the expected type {}",
+                crate::pg_type::regtype_text(conn, oid)
+            ),
+            None,
+        )
+    })?;
+    Ok(())
+}
+
+/// Checks the query and the parameter types of a `PREPARE` as PostgreSQL does
+/// when it runs the statement.
+fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
+    for type_text in &stmt.arg_types {
+        crate::pg_type::lookup_type_name(&pg_conn.conn, type_text)?;
+    }
+    prepare_statement_inner(pg_conn, &stmt.query)?;
+    Ok(())
 }
 
 /// Connection and session state changes that must follow a statement's
@@ -2096,6 +2106,9 @@ fn try_prepare_special(
     else {
         return Ok(None);
     };
+    if let FrontendStmt::Prepare(prepare) = &stmt {
+        check_prepare(pg_conn, prepare)?;
+    }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
