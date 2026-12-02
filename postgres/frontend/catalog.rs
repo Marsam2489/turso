@@ -1,6 +1,7 @@
 use crate::functions::validate_pg_input;
 use crate::pg_type::{
-    built_in_type, type_modifier_input, BuiltInType, InformationSchemaFacts, BUILT_IN_TYPES,
+    built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
+    InformationSchemaFacts, BUILT_IN_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -2693,9 +2694,12 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
         .map(|ty| quote_identifier(&ty.name))
 }
 
-/// The `typcategory` of the built-in type with this oid.
+/// The `typcategory` of the built-in type with this oid: `A` for the array of
+/// a built-in type.
 pub(crate) fn pg_type_category(oid: i64) -> Option<&'static str> {
-    built_in_type(oid).map(|info| info.category)
+    built_in_type(oid)
+        .map(|info| info.category)
+        .or_else(|| built_in_array_element(oid).map(|_| "A"))
 }
 
 #[derive(Debug)]
