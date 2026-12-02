@@ -2877,7 +2877,7 @@ impl Connection {
 
             // The schema already holds every stored type.
             match schema.populate_types_views_then_indices(
-                self.dialect().as_ref(),
+                &self.dialect(),
                 &syms,
                 &[],
                 unbuilt,

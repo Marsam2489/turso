@@ -30,9 +30,9 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            bind_self_reference, bind_stored_self_reference, emit_stored_column,
-            expr_type::column_type, translate_expr_no_constant_opt, walk_expr, walk_expr_mut,
-            NoConstantOptReason, SelfReference, WalkControl,
+            bind_self_reference, emit_stored_column, expr_type::column_type,
+            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+            SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         index::expression_type_ordering,
@@ -534,6 +534,19 @@ fn emit_column_constraints_validation(
             }],
             vec![],
         );
+        // The constraints are not in the schema yet, so this statement binds them.
+        for check in &mut check_constraints {
+            let mut expr = check.expr.clone();
+            bind_self_reference(
+                &mut expr,
+                &table_references.joined_tables()[0].table,
+                TableInternalId::SELF_TABLE,
+                namespace,
+                SelfReference::Check,
+                resolver,
+            )?;
+            check.bound = Some(Ok(expr));
+        }
         let mut check_resolver = resolver.fork();
         let skip_row_label = program.allocate_label();
         let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
@@ -758,13 +771,10 @@ pub fn translate_alter_table(
             }
 
             let col_normalized = normalize_ident(column_name);
-            let self_table = Table::BTree(Arc::new(btree.clone()));
-            // Whether `expr`, an expression of the table, reads the dropped column.
-            let reads_dropped_column = |expr: &ast::Expr, kind| -> Result<bool> {
-                let mut expr = expr.clone();
-                bind_stored_self_reference(&mut expr, &self_table, namespace, kind, resolver)?;
-                Ok(single_table_column_usage(&expr)
-                    .is_some_and(|(_, columns)| columns.get(dropped_index)))
+            // Whether `expr`, a bound expression of the table, reads the dropped column.
+            let reads_dropped_column = |expr: &ast::Expr| {
+                single_table_column_usage(expr)
+                    .is_some_and(|(_, columns)| columns.get(dropped_index))
             };
             for index in table_indexes.iter() {
                 // Referenced in regular index
@@ -780,9 +790,9 @@ pub fn translate_alter_table(
                     )));
                 }
                 // Referenced in expression index
-                for idx_col in &index.columns {
-                    if let Some(expr) = &idx_col.expr {
-                        if reads_dropped_column(expr, SelfReference::IndexExpression)? {
+                for pos in 0..index.columns.len() {
+                    if let Some(expr) = index.index_column_expr(pos)? {
+                        if reads_dropped_column(expr) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
                                 index.name.as_str()
@@ -791,8 +801,8 @@ pub fn translate_alter_table(
                     }
                 }
                 // Referenced in partial index
-                if let Some(where_clause) = &index.where_clause {
-                    if reads_dropped_column(where_clause, SelfReference::PartialIndexWhere)? {
+                if let Some(where_clause) = index.bound_where_clause()? {
+                    if reads_dropped_column(where_clause) {
                         return Err(LimboError::ParseError(format!(
                             "cannot drop column \"{column_name}\": indexed"
                         )));
@@ -853,9 +863,7 @@ pub fn translate_alter_table(
                     // Constraint on the dropped column: removed below
                     continue;
                 }
-                if !name_means_rowid_after_drop
-                    && reads_dropped_column(&check.expr, SelfReference::Check)?
-                {
+                if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()?) {
                     return Err(LimboError::ParseError(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));

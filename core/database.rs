@@ -1900,7 +1900,7 @@ impl Database {
                         None,
                         pager,
                         &syms,
-                        dialect.as_ref(),
+                        &dialect,
                         conn.experimental_custom_types_enabled(),
                     );
 
