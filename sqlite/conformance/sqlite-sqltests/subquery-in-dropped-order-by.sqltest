@@ -1,0 +1,36 @@
+@database :memory:
+
+# A query with an aggregate and no GROUP BY returns one row, so SQLite drops
+# its ORDER BY and generates no code for the subqueries in it. An error that
+# only planning such a subquery finds is not reported.
+
+@cross-check-integrity
+test in-column-count-in-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 WHERE 1 IN (SELECT 1, 2));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-dropped-order-by-with-from {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 FROM u WHERE 1 IN (SELECT 1, 2));
+}
+expect {
+    3
+}
+
+# The ORDER BY is not dropped, so the error is reported.
+test in-column-count-in-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a FROM t ORDER BY (SELECT 1 WHERE 1 IN (SELECT 1, 2));
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}
