@@ -2758,6 +2758,25 @@ expect {
     7|1.50|true|"2024-01-02T03:04:05+00:00"|"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"|[1,2]|{"a": 2, "b": 1}
 }
 
+test to-json-writes-a-condition-as-true-or-false {
+    SELECT to_json(1 = 1), to_json(NOT true), to_jsonb(2 > 1), to_json(1 IS NULL),
+           to_json(ARRAY[1 = 1, 2 < 1]), array_to_json(ARRAY[1 = 1]);
+}
+expect {
+    true|false|true|false|[true,false]|[true]
+}
+
+test to-json-writes-a-condition-over-columns-as-true-or-false {
+    CREATE TABLE to_json_conditions (n int, s text);
+    INSERT INTO to_json_conditions VALUES (2, 'ab');
+    SELECT to_json(n > 1), to_json(s LIKE 'a%'), to_json(n IN (1, 3)), to_json(n BETWEEN 1 AND 3),
+           to_json(s IS NULL), to_json(EXISTS (SELECT 1 FROM to_json_conditions))
+    FROM to_json_conditions;
+}
+expect {
+    true|true|false|true|false|true
+}
+
 test to-json-writes-a-regclass-and-a-regtype-as-their-names {
     SELECT to_json('pg_class'::regclass), to_json('int4'::regtype), to_jsonb('character varying'::regtype),
            to_json(0::regclass), to_json(99999::regtype),
