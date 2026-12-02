@@ -1,13 +1,13 @@
 //! `PREPARE`, `EXECUTE` and `DEALLOCATE` of SQL.
 //!
 //! A prepared statement is its query with the types of its parameters.
-//! `EXECUTE` writes each constant argument in place of its parameter, cast
-//! to the type that `PREPARE` gave, and the frontend runs the text that
-//! results. A client that sends `PREPARE` as a statement of its own, such as
-//! pg_dump, is the reason for this: a driver uses the extended query
-//! protocol instead.
+//! `EXECUTE` binds each constant argument, cast to the type that `PREPARE`
+//! gave, to the parameter of the query. A client that sends `PREPARE` as a
+//! statement of its own, such as pg_dump, is the reason for this: a driver
+//! uses the extended query protocol instead.
 
-use pg_query::protobuf::{Node, ParamRef, TypeCast};
+use pg_query::protobuf::a_const::Val;
+use pg_query::protobuf::{AConst, Node, ParamRef, TypeCast};
 use pg_query::{NodeEnum, NodeRef};
 
 use crate::policy_condition::deparse_expr;
@@ -18,7 +18,7 @@ use crate::sqlstate::{
 use crate::{ParseError, ParseResult};
 
 /// A prepared statement: its query, as pg_query prints it, and the type of
-/// each parameter, as written after `::`.
+/// each parameter, as written after `::` and without its modifiers.
 #[derive(Debug, Clone)]
 pub struct PgPrepareStmt {
     pub name: String,
@@ -29,8 +29,25 @@ pub struct PgPrepareStmt {
 #[derive(Debug, Clone)]
 pub struct PgExecuteStmt {
     pub name: String,
-    /// The text of each argument, which is a constant.
-    pub args: Vec<String>,
+    pub args: Vec<PgExecuteArg>,
+}
+
+/// What kind of constant an argument of `EXECUTE` is, which decides the types
+/// it can be coerced to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgConstantKind {
+    Null,
+    Boolean,
+    Number,
+    Other,
+}
+
+/// An argument of `EXECUTE`: a constant, or a signed number.
+#[derive(Debug, Clone)]
+pub struct PgExecuteArg {
+    pub kind: PgConstantKind,
+    /// The constant as SQL writes it.
+    pub literal: String,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +67,13 @@ pub fn not_prepared(name: &str) -> ParseError {
     ParseError::sqlstate(
         SQLSTATE_INVALID_SQL_STATEMENT_NAME,
         format!("prepared statement \"{name}\" does not exist"),
+    )
+}
+
+pub fn wrong_argument_count(name: &str) -> ParseError {
+    ParseError::sqlstate(
+        SQLSTATE_SYNTAX_ERROR,
+        format!("wrong number of parameters for prepared statement \"{name}\""),
     )
 }
 
@@ -82,13 +106,13 @@ pub fn try_extract_prepare(
         .map_err(|error| {
             ParseError::not_supported(format!("this statement in PREPARE: {error}"))
         })?;
-    let parameters = parameters_of(&query)?;
-    if let Some((_, _, number)) = parameters.iter().max_by_key(|(_, _, number)| *number) {
-        if *number as usize > arg_types.len() {
-            return Err(ParseError::not_supported(
-                "PREPARE with a parameter whose type is not written",
-            ));
-        }
+    if parameter_numbers(&query)?
+        .into_iter()
+        .any(|number| number as usize > arg_types.len())
+    {
+        return Err(ParseError::not_supported(
+            "PREPARE with a parameter whose type is not written",
+        ));
     }
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
@@ -109,14 +133,15 @@ pub fn try_extract_execute(
         .params
         .iter()
         .map(|param| {
-            if !is_constant(param) {
-                return Err(ParseError::not_supported(
-                    "EXECUTE with a parameter that is not a constant",
-                ));
-            }
-            deparse_expr(param)
+            let kind = constant_kind(param).ok_or_else(|| {
+                ParseError::not_supported("EXECUTE with a parameter that is not a constant")
+            })?;
+            Ok(PgExecuteArg {
+                kind,
+                literal: deparse_expr(param)?,
+            })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, ParseError>>()?;
     Ok(Some(PgExecuteStmt {
         name: stmt.name.clone(),
         args,
@@ -134,35 +159,10 @@ pub fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocate
     })
 }
 
-/// The query of `prepared` with each parameter replaced by its argument cast
-/// to the type of the parameter.
-pub fn bind_prepared(prepared: &PgPrepareStmt, args: &[String]) -> Result<String, ParseError> {
-    if args.len() != prepared.arg_types.len() {
-        return Err(ParseError::sqlstate(
-            SQLSTATE_SYNTAX_ERROR,
-            format!(
-                "wrong number of parameters for prepared statement \"{}\"",
-                prepared.name
-            ),
-        ));
-    }
-    let mut text = prepared.query.clone();
-    let mut parameters = parameters_of(&prepared.query)?;
-    parameters.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
-    for (start, end, number) in parameters {
-        let index = number as usize - 1;
-        text.replace_range(
-            start..end,
-            &format!("({})::{}", args[index], prepared.arg_types[index]),
-        );
-    }
-    Ok(text)
-}
-
-/// The byte span and the number of each parameter in `query`. The scanner
-/// finds every one, also in a part of the statement that the nodes of the
-/// parse tree do not list, such as the rows of a VALUES list.
-fn parameters_of(query: &str) -> Result<Vec<(usize, usize, i32)>, ParseError> {
+/// The number of each parameter in `query`. The scanner finds every one, also
+/// in a part of the statement that the nodes of the parse tree do not list,
+/// such as the rows of a VALUES list.
+fn parameter_numbers(query: &str) -> Result<Vec<i32>, ParseError> {
     use pg_query::protobuf::Token;
 
     let scan = pg_query::scan(query).map_err(|error| ParseError::PgQuery(error.into()))?;
@@ -174,14 +174,15 @@ fn parameters_of(query: &str) -> Result<Vec<(usize, usize, i32)>, ParseError> {
             query
                 .get(start + 1..end)
                 .and_then(|digits| digits.parse::<i32>().ok())
-                .map(|number| (start, end, number))
                 .ok_or_else(|| ParseError::internal_error("a parameter is not $ and a number"))
         })
         .collect()
 }
 
-/// The text of a type name, as it follows `::`.
-fn type_text(type_name: pg_query::protobuf::TypeName) -> Result<String, ParseError> {
+/// The text of a type name, as it follows `::`. PostgreSQL ignores the
+/// modifiers of the type of a parameter, so they are left out.
+fn type_text(mut type_name: pg_query::protobuf::TypeName) -> Result<String, ParseError> {
+    type_name.typmods.clear();
     let cast = Node {
         node: Some(NodeEnum::TypeCast(Box::new(TypeCast {
             arg: Some(Box::new(Node {
@@ -200,14 +201,27 @@ fn type_text(type_name: pg_query::protobuf::TypeName) -> Result<String, ParseErr
         .ok_or_else(|| ParseError::internal_error(format!("unexpected deparse of a type: {text}")))
 }
 
-/// Whether `node` is a constant, a cast of one, or a signed number.
-fn is_constant(node: &Node) -> bool {
-    match node.node.as_ref() {
-        Some(NodeEnum::AConst(_)) => true,
-        Some(NodeEnum::TypeCast(cast)) => cast.arg.as_deref().is_some_and(is_constant),
-        Some(NodeEnum::AExpr(expr)) => {
-            expr.lexpr.is_none() && expr.rexpr.as_deref().is_some_and(is_constant)
+/// The kind of `node` if it is a constant or a signed number.
+fn constant_kind(node: &Node) -> Option<PgConstantKind> {
+    match node.node.as_ref()? {
+        NodeEnum::AConst(constant) => Some(const_kind(constant)),
+        NodeEnum::AExpr(expr) if expr.lexpr.is_none() => {
+            match expr.rexpr.as_deref()?.node.as_ref()? {
+                NodeEnum::AConst(constant) if const_kind(constant) == PgConstantKind::Number => {
+                    Some(PgConstantKind::Number)
+                }
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+fn const_kind(constant: &AConst) -> PgConstantKind {
+    match (constant.isnull, constant.val.as_ref()) {
+        (true, _) | (_, None) => PgConstantKind::Null,
+        (_, Some(Val::Boolval(_))) => PgConstantKind::Boolean,
+        (_, Some(Val::Ival(_) | Val::Fval(_))) => PgConstantKind::Number,
+        (_, Some(Val::Sval(_) | Val::Bsval(_))) => PgConstantKind::Other,
     }
 }

@@ -9,7 +9,7 @@ use crate::catalog::{self, PostgresDialect};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
-use crate::pg_type::{regtype_oid_of_text, type_exists, RegClassInput};
+use crate::pg_type::{regtype_oid_of_text, type_exists, NamedTypeKind, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
@@ -25,14 +25,16 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
+use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
+use turso_pg_parser::prepared::{PgConstantKind, PgExecuteArg, PgExecuteStmt};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-    SQLSTATE_DUPLICATE_SCHEMA, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DATATYPE_MISMATCH,
+    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_SCHEMA,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_SCHEMA_NAME,
+    SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE, SQLSTATE_RESERVED_NAME,
+    SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 use turso_pg_parser::translator::{
     check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview, is_tx_exit_stmt,
@@ -475,31 +477,6 @@ enum Translation<'a> {
     Translated(Box<TranslatedStatement<'a>>),
 }
 
-impl Translation<'_> {
-    /// The translation without a borrow of the text of the statement.
-    fn into_owned(self) -> Translation<'static> {
-        match self {
-            Translation::Prepared(stmt) => Translation::Prepared(stmt),
-            Translation::Translated(stmt) => {
-                let TranslatedStatement {
-                    translated,
-                    sql,
-                    result_kind,
-                    marks_query_start,
-                    enum_labels,
-                } = *stmt;
-                Translation::Translated(Box::new(TranslatedStatement {
-                    translated,
-                    sql: Cow::Owned(sql.into_owned()),
-                    result_kind,
-                    marks_query_start,
-                    enum_labels,
-                }))
-            }
-        }
-    }
-}
-
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
     translated: TranslateResult,
@@ -527,20 +504,18 @@ fn translate_statement<'a>(
 
     let parse_result = turso_pg_parser::parse(sql).map_err(crate::error::sql_parse_error)?;
 
-    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
-        .map_err(|e| translation_error(&pg_conn.conn, e))?
-    {
-        let bound = session_state(&pg_conn.conn)?
-            .prepared(&execute.name)
-            .and_then(|prepared| turso_pg_parser::prepared::bind_prepared(&prepared, &execute.args))
-            .map_err(|e| translation_error(&pg_conn.conn, e))?;
-        return Ok(translate_statement(pg_conn, &bound)?.into_owned());
-    }
-
     // In an aborted transaction block PostgreSQL accepts only the statements
     // that end it and rejects everything else with 25P02.
     if pg_conn.tx.is_aborted() && !is_tx_exit_stmt(&parse_result) {
         return Err(in_failed_sql_transaction_error());
+    }
+
+    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?
+    {
+        return Ok(Translation::Prepared(Box::new(execute_prepared(
+            pg_conn, &execute,
+        )?)));
     }
 
     // The single definition of what counts as the transaction's first
@@ -657,6 +632,104 @@ fn translate_statement<'a>(
         marks_query_start,
         enum_labels: check_enum_labels(&parse_result),
     })))
+}
+
+/// The query that `PREPARE` kept, with the arguments of `execute` bound as
+/// the extended protocol binds the parameters of a Bind message.
+fn execute_prepared(
+    pg_conn: &Arc<PgConnectionInner>,
+    execute: &PgExecuteStmt,
+) -> Result<crate::Statement> {
+    let prepared = session_state(&pg_conn.conn)?
+        .prepared(&execute.name)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    if execute.args.len() != prepared.arg_types.len() {
+        return Err(translation_error(
+            &pg_conn.conn,
+            turso_pg_parser::prepared::wrong_argument_count(&prepared.name),
+        ));
+    }
+    let values = execute
+        .args
+        .iter()
+        .zip(&prepared.arg_types)
+        .enumerate()
+        .map(|(i, (arg, type_text))| execute_argument_value(pg_conn, i + 1, arg, type_text))
+        .collect::<Result<Vec<_>>>()?;
+    let tag = CommandTag::of(
+        &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
+    );
+    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
+    for (i, value) in values.into_iter().enumerate() {
+        let index = stmt
+            .parameter_index(&format!("${}", i + 1))
+            .or_else(|| NonZero::new(i + 1));
+        if let Some(index) = index {
+            stmt.bind_at(index, value)
+                .map_err(crate::error::Error::into_core_error)?;
+        }
+    }
+    Ok(stmt.with_executed_tag(tag))
+}
+
+/// The value of a constant argument of `EXECUTE`, coerced to the type of its
+/// parameter as an assignment does.
+fn execute_argument_value(
+    pg_conn: &Arc<PgConnectionInner>,
+    number: usize,
+    arg: &PgExecuteArg,
+    type_text: &str,
+) -> Result<Value> {
+    if arg.kind == PgConstantKind::Null {
+        return Ok(Value::Null);
+    }
+    reject_uncoercible_argument(&pg_conn.conn, number, arg, type_text)?;
+    let mut stmt =
+        prepare_statement_inner(pg_conn, &format!("SELECT ({})::{type_text}", arg.literal))?;
+    stmt.run_collect_rows()
+        .map_err(crate::error::Error::into_core_error)?
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next())
+        .ok_or_else(|| LimboError::InternalError("the cast of an argument has no value".into()))
+}
+
+/// PostgreSQL has no assignment cast from a boolean to a number or from a
+/// number to a boolean, though an explicit cast exists for both.
+fn reject_uncoercible_argument(
+    conn: &Arc<Connection>,
+    number: usize,
+    arg: &PgExecuteArg,
+    type_text: &str,
+) -> Result<()> {
+    const BOOL: i64 = 16;
+    const STRING_TYPES: [i64; 4] = [19, 25, 1042, 1043];
+    let named = crate::pg_type::lookup_type_name(conn, type_text)?;
+    let NamedTypeKind::BuiltIn { oid, .. } = named.kind else {
+        return Ok(());
+    };
+    if named.array_dimensions > 0 {
+        return Ok(());
+    }
+    let given = match arg.kind {
+        PgConstantKind::Boolean if oid != BOOL && !STRING_TYPES.contains(&oid) => "boolean",
+        PgConstantKind::Number if oid == BOOL => {
+            if arg.literal.contains(['.', 'e', 'E']) {
+                "numeric"
+            } else {
+                "integer"
+            }
+        }
+        _ => return Ok(()),
+    };
+    Err(sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!(
+            "parameter ${number} of type {given} cannot be coerced to the expected type {}",
+            crate::pg_type::regtype_text(conn, oid)
+        ),
+        None,
+    ))
 }
 
 /// Connection and session state changes that must follow a statement's

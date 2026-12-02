@@ -130,6 +130,32 @@ expect error {
     prepared statement "q" does not exist
 }
 
+test execute-refuses-a-boolean-for-an-integer-parameter {
+    PREPARE b(int) AS SELECT $1;
+    EXECUTE b(true);
+}
+@sqlstate 42804
+expect error {
+    parameter \$1 of type boolean cannot be coerced to the expected type integer
+}
+
+test execute-refuses-a-number-for-a-boolean-parameter {
+    PREPARE b(bool) AS SELECT $1;
+    EXECUTE b(1);
+}
+@sqlstate 42804
+expect error {
+    parameter \$1 of type integer cannot be coerced to the expected type boolean
+}
+
+test the-modifier-of-a-parameter-type-is-ignored {
+    PREPARE vc(varchar(3)) AS SELECT $1;
+    EXECUTE vc('abcdef');
+}
+expect {
+    abcdef
+}
+
 @compat-gap "syntax:prepare"
 test prepare-with-a-parameter-whose-type-is-not-written {
     PREPARE q AS SELECT $1::int + 1;

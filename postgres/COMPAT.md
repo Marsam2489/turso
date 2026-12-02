@@ -808,7 +808,7 @@ Upgrade is not supported.
 | psql \bind | ❌ Not supported | |
 | psql \dconfig | ❌ Not supported | |
 | psql pipeline queries | ❌ Not supported | |
-| psql named prepared statements | 🟡 Partial | SQL-level PREPARE, EXECUTE and DEALLOCATE work when the types of all parameters are written in PREPARE and each EXECUTE argument is a constant |
+| psql named prepared statements | 🟡 Partial | SQL-level PREPARE, EXECUTE and DEALLOCATE work when the types of all parameters are written in PREPARE and each EXECUTE argument is a literal constant or a signed number. A statement named in PREPARE and one named in a Parse message are separate sets, so a name can be used in both |
 | Version aware psql | ❌ Not supported | |
 
 ## Additional Modules (contrib)
