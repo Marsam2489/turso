@@ -836,6 +836,127 @@ async fn begin_publish_window_gc_scenario(num_readers: usize, rounds: i64) {
 }
 
 #[test]
+fn shuttle_test_create_table_during_passive_checkpoint() {
+    let scheduler = PctScheduler::new(3, 100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(create_table_during_passive_checkpoint_scenario(2, 3)));
+}
+
+/// CREATE TABLE during a passive checkpoint publish.
+///
+/// CREATE TABLE takes table ids from `next_table_id` with no lock. A passive
+/// checkpoint publish holds only the clock lock and moves `next_table_id` below
+/// the root pages that it allocates. If the publish moves the counter up again,
+/// a later CREATE TABLE gets the id of a table that exists, and the two tables
+/// share rows. Each table holds one marker row, so a table that shows a
+/// different row or a different row count is the violation.
+async fn create_table_during_passive_checkpoint_scenario(
+    num_creators: usize,
+    tables_per_creator: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Builder::new_local(dir.path().join("test.db").to_str().unwrap())
+        .experimental_mvcc_passive_checkpoint(true)
+        .build()
+        .await
+        .unwrap();
+    let setup = db.connect().unwrap();
+    let mut rows = setup
+        .query("PRAGMA journal_mode = 'experimental_mvcc'", ())
+        .await
+        .unwrap();
+    while let Ok(Some(_)) = rows.next().await {}
+    drop(rows);
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1", ())
+        .await
+        .unwrap();
+
+    let checkpointer = {
+        let conn = db.connect().unwrap();
+        turso_stress::future::spawn(async move {
+            for _ in 0..num_creators * tables_per_creator {
+                let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", ()).await;
+                shuttle::future::yield_now().await;
+            }
+        })
+    };
+
+    let mut creators = Vec::new();
+    for creator in 0..num_creators {
+        let conn = db.connect().unwrap();
+        creators.push(turso_stress::future::spawn(async move {
+            let mut created = Vec::new();
+            for i in 0..tables_per_creator {
+                let name = format!("t_{creator}_{i}");
+                // The blob makes overflow pages, so the checkpoint allocates root
+                // pages above the next table id and must move the counter down.
+                let created_ok = conn
+                    .execute(
+                        &format!(
+                            "CREATE TABLE {name}(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, pad BLOB)"
+                        ),
+                        (),
+                    )
+                    .await
+                    .is_ok()
+                    && conn
+                        .execute(
+                            &format!(
+                                "INSERT INTO {name} VALUES(1, '{name}', '{name}', randomblob(5000))"
+                            ),
+                            (),
+                        )
+                        .await
+                        .is_ok();
+                if created_ok {
+                    created.push(name);
+                }
+            }
+            created
+        }));
+    }
+
+    let mut tables = Vec::new();
+    for creator in creators {
+        tables.extend(creator.await.unwrap());
+    }
+    checkpointer.await.unwrap();
+    let conn = db.connect().unwrap();
+
+    // Table ids that the race gives out a second time go to these tables.
+    for i in 0..num_creators * tables_per_creator * 3 {
+        let name = format!("t_after_{i}");
+        conn.execute(
+            &format!("CREATE TABLE {name}(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, pad BLOB)"),
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            &format!("INSERT INTO {name} VALUES(1, '{name}', '{name}', randomblob(5000))"),
+            (),
+        )
+        .await
+        .unwrap();
+        tables.push(name);
+    }
+
+    for name in &tables {
+        assert_eq!(
+            query_string(
+                &conn,
+                &format!("SELECT count(*) || ':' || group_concat(a) || ':' || group_concat(b) FROM {name}")
+            )
+            .await,
+            format!("1:{name}:{name}"),
+            "table {name} must hold only its own marker row"
+        );
+    }
+    assert_eq!(query_string(&conn, "PRAGMA integrity_check").await, "ok");
+}
+
+#[test]
 fn shuttle_test_index_scan_after_concurrent_delete_rollback() {
     let scheduler = RunUntilYieldScheduler::default();
     let runner = shuttle::Runner::new(scheduler, shuttle_config());
