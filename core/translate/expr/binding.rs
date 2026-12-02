@@ -1156,16 +1156,22 @@ fn check_schema_expr_node(
         }
     }
     let expr: &Expr = expr;
-    not_valid_in_schema(expr, kind, &|name, argc| match resolver
-        .catalog
-        .resolve_function(name, argc)?
-    {
-        Some(func) => Ok(Some(func)),
-        None if stored_schema => {
-            refuse_clauses_of_unknown_function(expr)?;
-            Ok(None)
+    not_valid_in_schema(expr, kind, &|name, argc| {
+        match resolver.catalog.resolve_function(name, argc) {
+            Ok(Some(func)) => Ok(Some(func)),
+            Ok(None) if stored_schema => {
+                refuse_clauses_of_unknown_function(expr)?;
+                Ok(None)
+            }
+            Ok(None) => crate::bail_parse_error!("no such function: {name}"),
+            // Older Turso versions stored generated columns that call a
+            // built-in function with an argument count that it does not
+            // take. A generated column that does not bind stops the schema
+            // load, so this error is left to the statement that runs the
+            // call, and such a database still opens.
+            Err(_) if stored_schema && kind == SelfReference::GeneratedColumn => Ok(None),
+            Err(err) => Err(err),
         }
-        None => crate::bail_parse_error!("no such function: {name}"),
     })
 }
 

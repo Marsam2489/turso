@@ -341,7 +341,11 @@ fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
     let check = "CREATE TABLE t(a, b, CHECK(abs(a) > 0));";
     let index = "CREATE TABLE t(a, b); CREATE INDEX i ON t(abs(a));";
     let partial = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b) WHERE abs(a) > 0;";
+    let generated = "CREATE TABLE t(a, b, c AS (abs(a)));";
     let cases = [
+        (generated, "t", "nosuchfn(a ORDER BY b)"),
+        (generated, "t", "nosuchfn(a) FILTER (WHERE b > 0)"),
+        (generated, "t", "nosuchfn(a) OVER ()"),
         (check, "t", "nosuchfn(a ORDER BY b)"),
         (check, "t", "nosuchfn(a) FILTER (WHERE b > 0)"),
         (check, "t", "nosuchfn(a) OVER ()"),

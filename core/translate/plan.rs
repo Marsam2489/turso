@@ -2133,7 +2133,13 @@ impl TableReferences {
             .flatten()
             .filter(|index| {
                 (!may_be_null_row && index_expression_position(index, expr, table_ref).is_some())
-                    || schema_expr_is(index.bound_where_clause(), expr, table_ref)
+                    || schema_expr_is(
+                        index
+                            .bound_where_clause()
+                            .expect("the planner reads only a usable index"),
+                        expr,
+                        table_ref,
+                    )
             })
             .map(|index| index.name.as_str().to_string())
             .collect();
