@@ -803,6 +803,46 @@ expect {
     t|t|t|f
 }
 
+test extract-path-reads-a-string-literal-as-jsonb {
+    SELECT jsonb_extract_path('{"a":[1,2]}', 'a'), to_json(jsonb_extract_path('{"a":[1,2]}', 'a')),
+           jsonb_extract_path(NULL, 'a') IS NULL;
+}
+expect {
+    [1, 2]|[1, 2]|t
+}
+
+test extract-path-of-a-string-literal-equals-integer-errors {
+    SELECT jsonb_extract_path('{"n":1}', 'n') = 1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: jsonb = integer
+}
+
+# tursopg reads a string literal on the left of `->` and `#>` as json.
+# PostgreSQL cannot choose between json and jsonb and fails with 42725.
+@compat-gap "operator:unknown -> unknown"
+test arrow-of-a-string-literal-equals-integer-errors {
+    SELECT '{"n":1}' -> 'n' = 1;
+}
+@sqlstate 42725
+expect error {}
+@sqlstate 42883
+expect @tursopg error {
+    operator does not exist: json = integer
+}
+
+@compat-gap "operator:unknown #> unknown"
+test path-arrow-of-a-string-literal-equals-integer-errors {
+    SELECT '{"n":{"m":1}}' #> '{n,m}' = 1;
+}
+@sqlstate 42725
+expect error {}
+@sqlstate 42883
+expect @tursopg error {
+    operator does not exist: json = integer
+}
+
 # Known differences of @> and <@
 
 # tursopg compares a json or text value as jsonb, where PostgreSQL has @> only
