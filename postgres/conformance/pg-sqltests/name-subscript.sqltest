@@ -1,0 +1,40 @@
+# pg_dump reads typname[0] to tell the array types from the others.
+
+@database :memory:
+
+test subscript-zero-of-a-name-is-its-first-character {
+    SELECT typname[0] FROM pg_type WHERE oid = 25;
+}
+expect {
+    t
+}
+
+test every-subscript-from-0-to-63-of-a-name-is-a-character-or-empty {
+    SELECT typname[0], typname[1], typname[2], typname[3], typname[4] = '', typname[63] = ''
+    FROM pg_type WHERE oid = 23;
+}
+expect {
+    i|n|t|4|t|t
+}
+
+test a-subscript-of-a-name-outside-0-to-63-is-null {
+    SELECT typname[-1] IS NULL, typname[64] IS NULL
+    FROM pg_type WHERE oid = 23;
+}
+expect {
+    t|t
+}
+
+test the-second-subscript-of-a-text-array-element-is-null {
+    SELECT (ARRAY['ab', 'cd'])[1][0] IS NULL, (ARRAY['ab', 'cd'])[1][1] IS NULL;
+}
+expect {
+    t|t
+}
+
+test a-name-column-reached-through-a-row-alias-is-subscripted {
+    SELECT (t).typname[0] FROM pg_type t WHERE oid = 23;
+}
+expect {
+    i
+}

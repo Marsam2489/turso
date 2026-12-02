@@ -711,6 +711,27 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
+    /// The element at `subscript` of a text value that the first subscript of
+    /// an expression reaches, or None, which gives NULL, as SQLite does for a
+    /// text that is not an array.
+    ///
+    /// PostgreSQL's `name` type has subscripts that give its bytes, and
+    /// pg_dump reads `typname[0]` to find the array types. A text that is
+    /// not a `name` has none.
+    fn subscript_of_text(&self, _text: &str, _subscript: i64) -> Option<String> {
+        None
+    }
+
+    /// Whether `column` of the table `table` has PostgreSQL's `name` type.
+    /// The first subscript of such a column gives a byte of its text.
+    ///
+    /// FIXME(registered-types): A registered `name` type replaces this lookup
+    /// by table and column name, which misses a `name` that comes from a
+    /// subquery, a view or a cast.
+    fn is_name_column(&self, _table: &str, _column: &str) -> bool {
+        false
+    }
+
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
     /// or comparison operator, `||`, `~~` (LIKE) or `@>`. An error refuses the

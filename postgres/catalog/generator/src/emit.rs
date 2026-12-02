@@ -236,6 +236,29 @@ pub(crate) fn emit_builtin_catalogs(code: &mut String, tables: &[Table]) {
     code.push_str("];\n");
 }
 
+/// Writes the columns that have the type `name`, as pairs of a catalog and a column.
+pub(crate) fn emit_name_columns(code: &mut String, tables: &[Table]) {
+    let columns: Vec<(&str, &str)> = tables
+        .iter()
+        .flat_map(|table| {
+            table
+                .fields
+                .iter()
+                .filter(|field| field.bki_type == "name")
+                .map(|field| (table.catalog.name.as_str(), field.name))
+        })
+        .collect();
+    code.push_str(&format!(
+        "\n/// The columns of type `name`, each as a catalog and a column.\n\
+         pub static NAME_COLUMNS: [(&str, &str); {}] = [\n",
+        columns.len()
+    ));
+    for (catalog, column) in columns {
+        code.push_str(&format!("    (\"{catalog}\", \"{column}\"),\n"));
+    }
+    code.push_str("];\n");
+}
+
 /// The source text of `items`, with the layout of prettyplease.
 fn formatted(items: TokenStream) -> String {
     let file = syn::parse2(items).expect("the generator writes valid Rust items");

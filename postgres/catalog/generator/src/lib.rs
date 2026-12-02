@@ -140,6 +140,7 @@ pub fn generate(bki: &str) -> Result<String, String> {
         tables.push(table);
     }
     emit::emit_builtin_catalogs(&mut code, &tables);
+    emit::emit_name_columns(&mut code, &tables);
     Ok(code)
 }
 

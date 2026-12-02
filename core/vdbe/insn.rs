@@ -1063,6 +1063,7 @@ pub enum Insn {
         array_reg: usize,
         index_reg: usize,
         dest: usize,
+        text_subscript: bool,
     },
 
     /// Get the number of elements in a record-format array BLOB.

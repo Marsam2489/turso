@@ -812,13 +812,14 @@ pub fn insn_to_row(
                 array_reg,
                 index_reg,
                 dest,
+                text_subscript,
             } => (
                 "ArrayElement",
                 *array_reg as i64,
                 *index_reg as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                *text_subscript as i64,
                 String::new(),
             ),
             Insn::ArrayLength { reg, dest } => (

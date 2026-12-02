@@ -562,6 +562,25 @@ impl Dialect for PostgresDialect {
     fn json_contains_function(&self) -> Option<&'static str> {
         Some("jsonb_contains")
     }
+
+    fn is_name_column(&self, table: &str, column: &str) -> bool {
+        turso_pg_catalog::NAME_COLUMNS
+            .iter()
+            .any(|(catalog, name)| {
+                catalog.eq_ignore_ascii_case(table) && name.eq_ignore_ascii_case(column)
+            })
+    }
+
+    fn subscript_of_text(&self, text: &str, subscript: i64) -> Option<String> {
+        if !(0..64).contains(&subscript) {
+            return None;
+        }
+        match text.as_bytes().get(subscript as usize) {
+            None => Some(String::new()),
+            Some(byte) if byte.is_ascii() => Some(char::from(*byte).to_string()),
+            Some(_) => None,
+        }
+    }
 }
 
 /// `concat_ws(separator, ...)` with PostgreSQL's rule: every argument that is

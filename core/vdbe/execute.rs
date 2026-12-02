@@ -3071,7 +3071,7 @@ pub fn op_array_element(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -3079,6 +3079,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            text_subscript,
         },
         insn
     );
@@ -3111,6 +3112,10 @@ pub fn op_array_element(
             },
             Err(_) => Value::Null,
         },
+        Value::Text(text) if *text_subscript => connection
+            .dialect()
+            .subscript_of_text(text.as_str(), *subscript)
+            .map_or(Value::Null, Value::build_text),
         _ => Value::Null,
     };
 

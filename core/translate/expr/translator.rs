@@ -978,6 +978,29 @@ fn translate_cast_expr(
     Ok(target_register)
 }
 
+/// Whether `expr` is a column that the dialect says has the `name` type.
+fn is_name_column(
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    expr: &ast::Expr,
+) -> bool {
+    let ast::Expr::Column { table, column, .. } = super::expr_type::without_wrappers(expr) else {
+        return false;
+    };
+    let Some((_, table)) =
+        referenced_tables.and_then(|tables| tables.find_table_by_internal_id(*table))
+    else {
+        return false;
+    };
+    let Some(column) = table.get_column_at(*column).and_then(|c| c.name.as_deref()) else {
+        return false;
+    };
+    resolver
+        .catalog
+        .dialect
+        .is_name_column(table.name(), column)
+}
+
 /// What the dialect decides about the CAST of `operand`. A CAST without a
 /// type name is SQLite's, and goes by the rules of the engine.
 pub(crate) fn apply_dialect_cast(
@@ -1487,9 +1510,10 @@ fn translate_function_call_expr(
                     )
                 }
                 ScalarFunc::ArrayElement => {
+                    let text_subscript = is_name_column(referenced_tables, resolver, &args[0]);
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
                                 [array_reg <- 0, index_reg <- 1],
-                                Insn::ArrayElement { array_reg, index_reg, dest: target_register })
+                                Insn::ArrayElement { array_reg, index_reg, dest: target_register, text_subscript })
                 }
                 ScalarFunc::ArraySetElement => {
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
