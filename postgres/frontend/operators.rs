@@ -36,7 +36,8 @@ pub(crate) struct Operator {
 /// it:
 ///
 /// 1. An operand has a type that `CHECKED_TYPES` does not name, or has no
-///    type at all: the engine runs its own operator.
+///    type at all: the engine runs its own operator. The same holds for an
+///    operator that is not a comparison when an operand is json or jsonb.
 /// 2. The operator is not a comparison and an operand is of a type in
 ///    `OPERATORS_RUN_BY_CORE`: the operator signatures of that type in core
 ///    decide whether the operator exists. The rows are not asked.
@@ -59,6 +60,14 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     };
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    }
+    // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text`, `jsonb ? text` and `jsonb - text`. Until it has them all, the engine runs every other operator on an operand of these types.
+    let has_json = types
+        .iter()
+        .flatten()
+        .any(|ty| matches!(ty.oid, JSON | JSONB));
+    if has_json && !COMPARISONS.contains(&op) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
     if !is_run_by_core(op, &types) {
@@ -360,10 +369,13 @@ fn integer_type(oid: i64) -> Option<IntegerType> {
 ///    operands of that type: each string literal is read as that type.
 /// 4. Otherwise the engine runs its own comparisons.
 ///
-/// Every type of `CHECKED_TYPES` but regclass and regtype has a row for `=` and
-/// `<>` with itself, and they take the rows of oid, so a common type never makes
-/// the operator undefined. A string literal in a list with a regclass is read
-/// as a regclass, as PostgreSQL does, where `=` reads it as an oid.
+/// Every type of `CHECKED_TYPES` but json, regclass and regtype has a row for
+/// `=` and `<>` with itself, and regclass and regtype take the rows of oid, so
+/// a common type other than json never makes the operator undefined. A string
+/// literal in a list with a regclass is read as a regclass, as PostgreSQL
+/// does, where `=` reads it as an oid.
+///
+/// FIXME(pg-catalog): PostgreSQL has no `=` for json, and refuses a list of json values with 42883. Here the engine compares their texts, as it does for `json = json`, because `fits` takes json to be any type of its typcategory. A lookup of the implicit casts in pg_cast replaces this.
 pub(crate) fn choose_list_operator(
     op: &str,
     operands: &[OperandType],
@@ -701,12 +713,13 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, json, jsonb, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
+/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
 /// FIXME(pg-catalog): The rule that regclass and regtype take the operators of oid is hand-coded here and in `fits`, `choose_operator` and `choose_list_operator`, by the type's name. PostgreSQL has no `pg_operator` rows for them: it takes those of oid through the binary-coercible `pg_cast` row from regclass to oid. A lookup of the implicit casts of `pg_cast` from an operand type to a type that has rows replaces this, and the same lookup gives varchar the operators of text.
 /// The types whose operators are decided by the rows of `OPERATORS`. Varchar
 /// has no rows of its own: it takes the operators of text. Regclass and regtype
-/// have none either: they take the operators of oid.
-const CHECKED_TYPES: [i64; 17] = [
+/// have none either: they take the operators of oid. Json has no comparison
+/// in PostgreSQL, and only the comparisons of json and jsonb are decided.
+const CHECKED_TYPES: [i64; 19] = [
     BOOL,
     BYTEA,
     OID,
@@ -724,6 +737,8 @@ const CHECKED_TYPES: [i64; 17] = [
     TIMESTAMP,
     TIMESTAMPTZ,
     UUID,
+    JSON,
+    JSONB,
 ];
 
 /// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory, and so varchar, which has no operators of its own, to text. A lookup in a pg_cast table replaces this.
@@ -794,6 +809,7 @@ const INT2: i64 = 21;
 const INT4: i64 = 23;
 const TEXT: i64 = 25;
 const OID: i64 = 26;
+const JSON: i64 = 114;
 const REGCLASS: i64 = 2205;
 const REGTYPE: i64 = 2206;
 const FLOAT4: i64 = 700;
@@ -803,6 +819,7 @@ const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
 const NUMERIC: i64 = 1700;
 const UUID: i64 = 2950;
+const JSONB: i64 = 3802;
 const VARCHAR: i64 = 1043;
 
 macro_rules! operators {
@@ -1061,6 +1078,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2975, ">", UUID, UUID, BOOL, 2974, 2976, false, false),
     (2976, "<=", UUID, UUID, BOOL, 2977, 2975, false, false),
     (2977, ">=", UUID, UUID, BOOL, 2976, 2974, false, false),
+    (3240, "=", JSONB, JSONB, BOOL, 3240, 3241, true, true),
+    (3241, "<>", JSONB, JSONB, BOOL, 3241, 3240, false, false),
+    (3242, "<", JSONB, JSONB, BOOL, 3243, 3245, false, false),
+    (3243, ">", JSONB, JSONB, BOOL, 3242, 3244, false, false),
+    (3244, "<=", JSONB, JSONB, BOOL, 3245, 3243, false, false),
+    (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
 ];
 
 #[cfg(test)]
@@ -1274,8 +1297,10 @@ mod tests {
             // operators of oid through its implicit cast to oid. It has none
             // for varchar either: varchar takes those of text.
             // FIXME(pg-catalog): The implicit cast of varchar to text is not a row of `CASTS` yet, so this test cannot look it up and names the two types. With that row, the test requires an implicit cast to a type that has rows, and the names go away.
+            // Json has no row because PostgreSQL has no comparison of json,
+            // and only the comparisons of json are decided.
             assert!(
-                oid == VARCHAR || is_oid_alias(oid) || in_rows(oid),
+                oid == VARCHAR || oid == JSON || is_oid_alias(oid) || in_rows(oid),
                 "no row takes type {oid}, which CHECKED_TYPES names"
             );
         }
