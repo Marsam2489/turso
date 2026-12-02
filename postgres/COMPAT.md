@@ -168,8 +168,8 @@ the comparisons of text are checked: `text_column + 1` runs, and
 `uuid_column = text_column` is compared. An operand of a type without rows
 (time, inet, arrays, domains over them, enums) is not
 checked. For a json or jsonb operand only the comparisons are checked: `jsonb_column = 1` and
-`json_column -> 'a' < 1` fail with 42883, while `json_column = json_column` is
-compared as text, where PostgreSQL has no comparison of json. Neither is an operand that is a subquery, or that reads a column of
+`json_column -> 'a' < 1` fail with 42883, and so does `json_column = json_column`,
+because PostgreSQL has no comparison of json. Neither is an operand that is a subquery, or that reads a column of
 a subquery, a CTE, a view or a catalog table, unless the column has one of the
 types boolean, smallint, bigint, numeric, varchar, date, timestamp,
 timestamptz or uuid: `text_column = (SELECT 1)` is compared. A string literal next to a value of a number type is read as that type when

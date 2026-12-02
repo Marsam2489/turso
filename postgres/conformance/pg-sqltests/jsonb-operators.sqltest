@@ -803,6 +803,56 @@ expect {
     t|t|t|f
 }
 
+test json-equals-json-errors {
+    SELECT '{}'::json = '{}'::json;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json = json
+}
+
+test json-less-than-json-errors {
+    SELECT '{}'::json < '{}'::json;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json < json
+}
+
+test json-in-a-list-of-json-errors {
+    SELECT '{}'::json IN ('{}'::json, '[]'::json);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json = json
+}
+
+test json-between-json-errors {
+    SELECT '{}'::json BETWEEN '{}'::json AND '{}'::json;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json >= json
+}
+
+test json-column-equals-a-string-literal-errors {
+    CREATE TABLE json_comparisons (a json);
+    INSERT INTO json_comparisons VALUES ('{}');
+    SELECT a = '{}' FROM json_comparisons;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json = unknown
+}
+
+test json-equals-jsonb-errors {
+    SELECT '{}'::json = '{}'::jsonb;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json = jsonb
+}
+
 test extract-path-reads-a-string-literal-as-jsonb {
     SELECT jsonb_extract_path('{"a":[1,2]}', 'a'), to_json(jsonb_extract_path('{"a":[1,2]}', 'a')),
            jsonb_extract_path(NULL, 'a') IS NULL;
