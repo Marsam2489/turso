@@ -4873,8 +4873,8 @@ impl PostgreSQLTranslator {
         }
         // A call with another number of arguments finds no function, which is
         // the error PostgreSQL reports first.
-        if takes_anyelement(&func_name)
-            && func_call.args.len() == 1
+        if polymorphic_argument_counts(&func_name)
+            .is_some_and(|counts| counts.contains(&func_call.args.len()))
             && is_untyped_literal(&func_call.args[0])
         {
             return Err(ParseError::sqlstate(
@@ -11145,14 +11145,19 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
     }
 }
 
-/// Whether the function `name` has one parameter of the type anyelement,
-/// whose type PostgreSQL takes from the argument.
+/// The numbers of arguments that the function `name` takes, when its first
+/// parameter is polymorphic: PostgreSQL takes its type from the argument.
 // FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
-// in pg_proc, which are (anyelement). Function resolution in pg_proc, which
+// in pg_proc, which are (anyelement), and of array_to_json, which are
+// (anyarray) and (anyarray, boolean). Function resolution in pg_proc, which
 // refuses an argument of the type unknown for a polymorphic parameter,
 // replaces this list.
-fn takes_anyelement(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "to_json" | "to_jsonb")
+fn polymorphic_argument_counts(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    match name.to_ascii_lowercase().as_str() {
+        "to_json" | "to_jsonb" => Some(1..=1),
+        "array_to_json" => Some(1..=2),
+        _ => None,
+    }
 }
 
 /// Whether `node` is a quoted literal or NULL without a type. PostgreSQL gives

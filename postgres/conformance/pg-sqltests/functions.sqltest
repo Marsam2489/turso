@@ -2668,6 +2668,22 @@ expect {
     [[1,2],| [3,4]]
 }
 
+test array-to-json-of-a-literal-without-a-type {
+    SELECT array_to_json('{1}');
+}
+@sqlstate 42804
+expect error {
+    could not determine polymorphic type because input has type unknown
+}
+
+test array-to-json-pretty-of-a-literal-without-a-type {
+    SELECT array_to_json('{1}', true);
+}
+@sqlstate 42804
+expect error {
+    could not determine polymorphic type because input has type unknown
+}
+
 test array-to-json-writes-booleans-as-true-and-false {
     SELECT array_to_json(ARRAY[true, false, NULL]),
            array_to_json(ARRAY[[true], [false]]);
