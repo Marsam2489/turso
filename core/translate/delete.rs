@@ -419,7 +419,7 @@ pub fn prepare_delete_plan(
             .rowset_plan
             .as_mut()
             .expect("ensure_delete_uses_rowset makes a rowset plan");
-        rowset_plan.non_from_clause_subqueries = where_subqueries;
+        rowset_plan.bound_subqueries = where_subqueries;
     }
 
     Ok(Plan::Delete(Box::new(delete_plan)))
@@ -544,6 +544,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         values: vec![],
         window: None,
         non_from_clause_subqueries: vec![],
+        bound_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
