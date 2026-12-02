@@ -142,11 +142,7 @@ pub(super) fn emit_member_columns(
             constant_mask: 0,
             start_reg: values_start + column,
             dest: dest + width + column,
-            func: FuncCtx {
-                func: Func::Scalar(ScalarFunc::Typeof),
-                arg_count: 1,
-                collation: CollationSeq::BINARY,
-            },
+            func: FuncCtx::new(Func::Scalar(ScalarFunc::Typeof), 1),
         });
     }
     emit_exact_value_record(program, values_start, width, dest + 2 * width);

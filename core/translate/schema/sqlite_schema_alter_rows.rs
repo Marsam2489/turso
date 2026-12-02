@@ -263,11 +263,10 @@ fn emit_rewrite_of_every_row(
             constant_mask: 0,
             start_reg: first_column,
             dest: out,
-            func: FuncCtx {
-                func: Func::AlterTable(func),
-                arg_count: SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),
-                collation: CollationSeq::BINARY,
-            },
+            func: FuncCtx::new(
+                Func::AlterTable(func),
+                SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),
+            ),
         });
 
         let record = program.alloc_register();
