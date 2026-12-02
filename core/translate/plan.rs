@@ -4116,6 +4116,10 @@ pub struct Window {
     pub frame: Frame,
     /// All window functions associated with this window.
     pub functions: Vec<WindowFunction>,
+    /// The columns of the tables of the window's subquery that the
+    /// subqueries of the query read, each with the subquery column that
+    /// holds it.
+    pub subquery_reads: Vec<(Expr, usize)>,
 }
 
 impl Window {
@@ -4140,6 +4144,7 @@ impl Window {
                 .collect(),
             frame,
             functions: vec![],
+            subquery_reads: vec![],
         })
     }
 
@@ -4153,6 +4158,7 @@ impl Window {
             order_by: bound.order_by,
             frame,
             functions: vec![],
+            subquery_reads: vec![],
         }
     }
 
