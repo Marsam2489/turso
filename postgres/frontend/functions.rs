@@ -1862,11 +1862,18 @@ fn write_json_of_type(
 fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
     let element_type = type_name.trim_end_matches("[]");
     let dimensions = (type_name.len() - element_type.len()) / 2;
-    // FIXME(pg-catalog): This hand-codes the typelem of int2vector and oidvector in pg_type: they are arrays of int2 and of oid. A lookup of typelem replaces the two arms.
-    match element_type {
-        "int2vector" => (JsonElement::of_type("int2"), dimensions + 1),
-        "oidvector" => (JsonElement::of_type("oid"), dimensions + 1),
-        _ => (JsonElement::of_type(element_type), dimensions),
+    // A type whose values are arrays, such as int2vector, says so where it
+    // is registered, and adds one dimension.
+    let element_of_values = crate::pg_type::BUILT_IN_TYPES
+        .iter()
+        .find(|ty| ty.name == element_type)
+        .and_then(|ty| match &ty.support {
+            crate::pg_type::Support::Registered(ty) => ty.array_element(),
+            crate::pg_type::Support::NotRegistered(_) => None,
+        });
+    match element_of_values {
+        Some(element) => (JsonElement::of_type(element), dimensions + 1),
+        None => (JsonElement::of_type(element_type), dimensions),
     }
 }
 
