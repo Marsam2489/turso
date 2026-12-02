@@ -60,7 +60,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
-    // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
+    // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text, bytea and jsonb only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
@@ -157,17 +157,19 @@ fn choose_like(operands: &[OperandType]) -> Result<OperatorChoice> {
     }))
 }
 
-/// FIXME(pg-catalog): This hand-codes how PostgreSQL resolves `-` with a jsonb left operand (`oper_select_candidate` in parse_oper.c): a string literal or a parameter on the right is text, because PostgreSQL prefers the string category for an operand of unknown type, and a text array, an integer or a text picks the row that takes it. It also hand-codes the oprcode of these rows, jsonb_delete. Operand types for arrays, the implicit casts of pg_cast and the function of each row let `choose_operator` resolve these rows as it resolves the others.
-/// The choice of `jsonb - x`, or `None` when the operator is not `-` with a
-/// jsonb value on the left.
+/// FIXME(pg-catalog): This hand-codes how PostgreSQL resolves `-` with a jsonb left operand and `||` with a jsonb operand (`oper_select_candidate` in parse_oper.c). For `-`, a string literal or a parameter on the right is text, because PostgreSQL prefers the string category for an operand of unknown type, and a text array, an integer or a text picks the row that takes it. For `||`, an operand of unknown type is jsonb, and a text takes the rows `anynonarray || text` and `text || anynonarray`. It also hand-codes the oprcode of these rows: jsonb_delete, jsonb_concat, anytextcat and textanycat. Operand types for arrays, the pseudo-types in pg_type, the implicit casts of pg_cast and the function of each row let `choose_operator` resolve these rows as it resolves the others.
+/// The choice of `jsonb - x` and of `||` next to a jsonb value, or `None`
+/// for another operator or operand.
 fn jsonb_operator_choice(op: &str, operands: &[OperandType]) -> Option<Result<OperatorChoice>> {
     let [left, right] = operands else {
         return None;
     };
-    if op != "-" || !is_jsonb(left) {
-        return None;
+    match op {
+        "-" if is_jsonb(left) => Some(jsonb_delete_choice(right)),
+        "||" if is_jsonb(left) => jsonb_concat_choice(right, true),
+        "||" if is_jsonb(right) => jsonb_concat_choice(left, false),
+        _ => None,
     }
-    Some(jsonb_delete_choice(right))
 }
 
 fn is_jsonb(operand: &OperandType) -> bool {
@@ -229,6 +231,74 @@ fn jsonb_delete_choice(right: &OperandType) -> Result<OperatorChoice> {
             result: jsonb,
         }),
     }))
+}
+
+/// The choice of `||` with a jsonb value on one side, on the left when
+/// `jsonb_is_left`, and `other` on the other side:
+///
+/// - A jsonb value, a string literal or a parameter: `jsonb_concat` joins two
+///   jsonb values. A string literal and a parameter are read as jsonb.
+/// - A text, or a value that casts to text implicitly, such as a varchar: the
+///   jsonb value is cast to text, and the engine joins the two texts, as
+///   PostgreSQL's `anytextcat` and `textanycat` do.
+/// - A value that core gives no type, such as NULL or the result of
+///   `string_agg`: the engine joins the two values as text.
+/// - An array of jsonb: `None`, and the engine adds the jsonb value to the
+///   array, as PostgreSQL's `array_append` and `array_prepend` do.
+/// - Another type, also another array: the operator is refused with 42883.
+fn jsonb_concat_choice(other: &OperandType, jsonb_is_left: bool) -> Option<Result<OperatorChoice>> {
+    let in_order = |jsonb_side: bool, other_side: bool| {
+        if jsonb_is_left {
+            vec![jsonb_side, other_side]
+        } else {
+            vec![other_side, jsonb_side]
+        }
+    };
+    let cast_other = match other {
+        OperandType::StringLiteral(_) => false,
+        // A parameter is read as jsonb, as PostgreSQL reads it.
+        OperandType::Untyped => true,
+        // FIXME(registered-types): Core gives no type to NULL, to a column of a subquery that reads a table, to a column of a table that is not STRICT, and to some function results, such as `string_agg` and `count(*)`. PostgreSQL joins such a value by its type: as jsonb for a jsonb value, as text for a text, and it fails for a number, such as count(*), which is a bigint. The engine joins it as text, as before the rows of jsonb, which is right for NULL and for a text. A type for each expression replaces this.
+        OperandType::Unnamed | OperandType::UntypedResult => {
+            return Some(Ok(OperatorChoice::LeftToTheEngine))
+        }
+        _ if is_jsonb(other) => false,
+        _ => {
+            let (oid, array_dimensions) = operand_oid(other)?;
+            if array_dimensions > 0 && oid == JSONB {
+                return None;
+            }
+            if array_dimensions > 0 || !implicitly_casts(oid, TEXT) {
+                let jsonb = "jsonb".to_string();
+                let name = operand_type_name(other);
+                let names = if jsonb_is_left {
+                    [jsonb.as_str(), name.as_str()]
+                } else {
+                    [name.as_str(), jsonb.as_str()]
+                };
+                return Some(Err(undefined_operator_of("||", &names)));
+            }
+            return Some(Ok(text_join_choice(jsonb_is_left)));
+        }
+    };
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == "||" && row.left == JSONB && row.right == JSONB)
+        .expect("OPERATORS has the row of jsonb || jsonb");
+    let jsonb = ast::Type {
+        name: "jsonb".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![jsonb.clone(), jsonb.clone()],
+        cast_operands: in_order(false, cast_other),
+        function: Some(OperatorFunction {
+            name: "jsonb_concat".to_string(),
+            result: jsonb,
+        }),
+    })))
 }
 
 /// The right type of the row of `jsonb - x` that takes `operand`: the type of
@@ -306,7 +376,6 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
     }
     let bytea_is_left = oids[0] == Some(BYTEA);
     let other = if bytea_is_left { oids[1] } else { oids[0] };
-    // FIXME(pg-catalog): PostgreSQL has the rows `anynonarray || text` (2780, `anytextcat`) and `text || anynonarray` (2779, `textanycat`) for this, and their functions convert the operand with its output function. Their operand type is a pseudo-type, which pg_type of tursopg does not have, so the rows are not in `OPERATORS` and this hand-codes them for bytea. A pg_type with the pseudo-types lets the rows decide, for every type.
     let joins_text = op == "||" && other.is_some_and(|oid| implicitly_casts(oid, TEXT));
     if !joins_text {
         let names: Vec<String> = oids
@@ -319,17 +388,30 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         return Some(Err(undefined_operator_of(op, &names)));
     }
+    Some(Ok(text_join_choice(bytea_is_left)))
+}
+
+/// The choice of `||` that joins a value of a type that is not text with a
+/// text, with the value on the left when `value_is_left`. PostgreSQL's rows
+/// `anynonarray || text` and `text || anynonarray` cast the value to text,
+/// and the engine joins the two texts.
+fn text_join_choice(value_is_left: bool) -> OperatorChoice {
+    // FIXME(pg-catalog): PostgreSQL has the rows `anynonarray || text` (2780, `anytextcat`) and `text || anynonarray` (2779, `textanycat`) for this, and their functions convert the operand with its output function. Their operand type is a pseudo-type, which pg_type of tursopg does not have, so the rows are not in `OPERATORS` and this hand-codes them for bytea and jsonb. A pg_type with the pseudo-types lets the rows decide, for every type.
     let text = ast::Type {
         name: "text".to_string(),
         size: None,
         array_dimensions: 0,
     };
-    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
-        id: if bytea_is_left { 2780 } else { 2779 },
+    OperatorChoice::Chosen(ChosenOperator {
+        id: if value_is_left {
+            ANYTEXTCAT
+        } else {
+            TEXTANYCAT
+        },
         operands: vec![text.clone(), text],
-        cast_operands: vec![bytea_is_left, !bytea_is_left],
+        cast_operands: vec![value_is_left, !value_is_left],
         function: None,
-    })))
+    })
 }
 
 /// The choice of the row `row` of bytea: both operands are read as bytea.
@@ -831,7 +913,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, json, inet, arrays and enums, of jsonb only those of its comparisons and of `-`, and none for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked, and a jsonb operand is checked for these operators only. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
+/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, json, inet, arrays and enums, of jsonb only those of its comparisons, `-` and `||`, and none for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked, and a jsonb operand is checked for these operators only. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
 /// FIXME(pg-catalog): The rule that regclass and regtype take the operators of oid is hand-coded here and in `fits`, `choose_operator` and `choose_list_operator`, by the type's name. PostgreSQL has no `pg_operator` rows for them: it takes those of oid through the binary-coercible `pg_cast` row from regclass to oid. A lookup of the implicit casts of `pg_cast` from an operand type to a type that has rows replaces this, and the same lookup gives varchar the operators of text.
 /// The types whose operators are decided by the rows of `OPERATORS`. Varchar
 /// has no rows of its own: it takes the operators of text. Regclass and regtype
@@ -938,6 +1020,14 @@ const UUID: i64 = 2950;
 const VARCHAR: i64 = 1043;
 const TEXT_ARRAY: i64 = 1009;
 const JSONB: i64 = 3802;
+
+/// The oid of the pg_operator row `anynonarray || text`, whose function is
+/// `anytextcat`. `OPERATORS` has neither this row nor the row of
+/// `TEXTANYCAT`, because their operand type is a pseudo-type.
+const ANYTEXTCAT: i64 = 2780;
+/// The oid of the pg_operator row `text || anynonarray`, whose function is
+/// `textanycat`.
+const TEXTANYCAT: i64 = 2779;
 
 macro_rules! operators {
     ($((
@@ -1201,6 +1291,7 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (3243, ">", JSONB, JSONB, BOOL, 3242, 3244, false, false),
     (3244, "<=", JSONB, JSONB, BOOL, 3245, 3243, false, false),
     (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
+    (3284, "||", JSONB, JSONB, JSONB, 0, 0, false, false),
     (3285, "-", JSONB, TEXT, JSONB, 0, 0, false, false),
     (3286, "-", JSONB, INT4, JSONB, 0, 0, false, false),
     (3398, "-", JSONB, TEXT_ARRAY, JSONB, 0, 0, false, false),
